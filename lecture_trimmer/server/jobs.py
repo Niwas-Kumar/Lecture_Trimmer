@@ -50,6 +50,7 @@ class Job:
     report_path: str | None = None
     outputs: dict = field(default_factory=dict)
     cost_inr: str | None = None
+    speech_cost_inr: str | None = None  # the part of cost_inr spent on speech recognition
     duration: float | None = None
     error: str | None = None
     error_reference: str | None = None
@@ -288,6 +289,7 @@ class Scheduler:
         usage = report.get("ai_usage") or {}
         if usage.get("reported_cost_inr") is not None:
             job.cost_inr = usage["reported_cost_inr"]
+            job.speech_cost_inr = (usage.get("cost_by_model_inr") or {}).get(config.PW_ASR_MODEL)
         source = report.get("source")
         # After the immutable snapshot exists, retries use it and the upload copy is freed.
         if source and Path(source).is_file() and job.input_path != source:

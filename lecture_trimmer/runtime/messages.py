@@ -14,7 +14,9 @@ def public_message(exc) -> str:
     quota_error = getattr(classifier, "ProviderQuotaError", ())
     if isinstance(exc, quota_error):
         return exc.public_message
-    from lecture_trimmer.integrations.pw_proxy import ProxyCallError
+    from lecture_trimmer.integrations.pw_proxy import IncompleteResponse, ProxyCallError
+    if isinstance(exc, IncompleteResponse):
+        return exc.public_message
     if isinstance(exc, ProxyCallError):
         if exc.category == 'access':
             return "Your access could not be verified. Sign in again and retry."

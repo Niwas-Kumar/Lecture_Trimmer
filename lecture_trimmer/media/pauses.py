@@ -37,6 +37,39 @@ def _ffmpeg_stderr(args, timeout):
     return result.stderr
 
 
+def silence_threshold(media: Path, duration: float) -> float:
+    """Silence level for this recording, relative to its own speaking loudness."""
+    timeout = max(120, duration / 10)
+    # Loudness from three 2-minute samples is as good as a full pass and ~6x faster.
+    levels = []
+    for fraction in (0.25, 0.5, 0.75) if duration > 600 else (0.0,):
+        level = _ffmpeg_stderr(["-ss", f"{duration * fraction:.1f}", "-t", "120", "-i", str(media),
+                                "-map", "0:a:0", "-af", "volumedetect"], timeout)
+        match = re.search(r"mean_volume:\s*(-?[\d.]+) dB", level)
+        if match and float(match.group(1)) > -90:
+            levels.append(float(match.group(1)))
+    # The loudest sample avoids mistaking a quiet stretch for the speaking level.
+    mean = max(levels) if levels else -20.0
+    # About 20 dB below average speech, kept within sane bounds for noisy rooms.
+    return max(-50.0, min(-28.0, mean - 20.0))
+
+
+def measure_silences(media: Path, duration: float, threshold: float, min_seconds: float) -> list[Pause]:
+    log = _ffmpeg_stderr(["-i", str(media), "-map", "0:a:0", "-af",
+                          f"silencedetect=n={threshold:.1f}dB:d={min_seconds}"], max(120, duration / 10))
+    pauses, start = [], None
+    for line in log.splitlines():
+        if "silence_start:" in line:
+            start = float(line.rsplit("silence_start:", 1)[1].split()[0])
+        elif "silence_end:" in line and start is not None:
+            end = float(line.rsplit("silence_end:", 1)[1].split()[0])
+            pauses.append(Pause(max(0.0, start), min(duration, end)))
+            start = None
+    if start is not None and duration - start >= min_seconds:
+        pauses.append(Pause(start, duration))
+    return pauses
+
+
 def detect_pauses(video: Path, duration: float, *, min_seconds=1.0, cache_dir: Path | None = None):
     """Return silences of at least `min_seconds`, cached per immutable source."""
     stat = video.stat()
@@ -49,31 +82,8 @@ def detect_pauses(video: Path, duration: float, *, min_seconds=1.0, cache_dir: P
             return [Pause(*p) for p in data["pauses"]], data["threshold_db"]
         except (ValueError, KeyError, TypeError, OSError):
             logger.warning("Ignoring invalid pause cache %s", cache.name)
-    timeout = max(120, duration / 10)
-    # Loudness from three 2-minute samples is as good as a full pass and ~6x faster.
-    levels = []
-    for fraction in (0.25, 0.5, 0.75) if duration > 600 else (0.0,):
-        level = _ffmpeg_stderr(["-ss", f"{duration * fraction:.1f}", "-t", "120", "-i", str(video),
-                                "-map", "0:a:0", "-af", "volumedetect"], timeout)
-        match = re.search(r"mean_volume:\s*(-?[\d.]+) dB", level)
-        if match and float(match.group(1)) > -90:
-            levels.append(float(match.group(1)))
-    # The loudest sample avoids mistaking a quiet stretch for the speaking level.
-    mean = max(levels) if levels else -20.0
-    # About 20 dB below average speech, kept within sane bounds for noisy rooms.
-    threshold = max(-50.0, min(-28.0, mean - 20.0))
-    log = _ffmpeg_stderr(["-i", str(video), "-map", "0:a:0", "-af",
-                          f"silencedetect=n={threshold:.1f}dB:d={min_seconds}"], timeout)
-    pauses, start = [], None
-    for line in log.splitlines():
-        if "silence_start:" in line:
-            start = float(line.rsplit("silence_start:", 1)[1].split()[0])
-        elif "silence_end:" in line and start is not None:
-            end = float(line.rsplit("silence_end:", 1)[1].split()[0])
-            pauses.append(Pause(max(0.0, start), min(duration, end)))
-            start = None
-    if start is not None and duration - start >= min_seconds:
-        pauses.append(Pause(start, duration))
+    threshold = silence_threshold(video, duration)
+    pauses = measure_silences(video, duration, threshold, min_seconds)
     staging = cache.with_suffix(".partial")
     staging.write_text(json.dumps({"pauses": [[p.start, p.end] for p in pauses], "threshold_db": threshold}),
                        encoding="utf-8")

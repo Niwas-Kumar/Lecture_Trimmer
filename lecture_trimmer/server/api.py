@@ -381,14 +381,21 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
     @router.get("/estimate")
     def estimate(seconds: float, request: Request):
         owner = user(request)
-        rates = []
+        rates, speech_rates = [], []
         for job in scheduler.list(owner):
             try:
                 if job.cost_inr and job.duration and job.status == "complete":
-                    rates.append(float(job.cost_inr) / (job.duration / 3600))
+                    hours = job.duration / 3600
+                    speech = float(job.speech_cost_inr or 0)
+                    rates.append((float(job.cost_inr) - speech) / hours)
+                    if speech:
+                        speech_rates.append(speech / hours)
             except ValueError:
                 continue
         rate = statistics.median(rates) if rates else 25.0
+        if config.SPEECH_ENGINE == "pw-transcribe":
+            # Measured on PW: about ₹31 per audio hour, ~10% of it silence that is not sent.
+            rate += statistics.median(speech_rates) if speech_rates else 28.0
         return {"inr": round(rate * max(seconds, 0) / 3600, 1), "inr_per_hour": round(rate, 1),
                 "basis": f"your last {len(rates)} lecture(s)" if rates else "a typical lecture"}
 
@@ -401,23 +408,19 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
             pending = json.loads((config.DATA_ROOT / "pending-update.json").read_text(encoding="utf-8")).get("version")
         except (OSError, ValueError, AttributeError):
             pending = None
-        try:
-            saved = json.loads((config.DATA_ROOT / "update-settings.json").read_text(encoding="utf-8"))
-            link_saved = bool(saved.get("manifest_url"))
-        except (OSError, ValueError, AttributeError):
-            link_saved = False
-        return {"installed": FROZEN, "version": VERSION, "pending": pending, "link_saved": link_saved}
+        return {"installed": FROZEN, "version": VERSION, "pending": pending}
 
     @router.post("/update/check")
     async def update_check(request: Request):
         same_origin(request)
         owner = await run_in_threadpool(user, request)
-        body = await request.json()
         if scheduler.busy():
             return {"message": "Finish or stop the lectures in progress before updating."}
         from desktop_runtime.desktop_update import UpdateError, check_and_stage
+        # Downloads run as the signed-in person, so the owner's Drive sharing decides access.
+        token = await run_in_threadpool(getattr(resolve_user, "drive_token", lambda _request: ""), request)
         try:
-            message = await run_in_threadpool(check_and_stage, str(body.get("link") or "")[:2000])
+            message = await run_in_threadpool(check_and_stage, token)
         except UpdateError as exc:
             message = str(exc)
         except Exception as exc:
@@ -482,6 +485,12 @@ def signed_in_resolver(auth):
             return None
         factory = (lambda: auth.job_session(cookie)) if getattr(auth, "desktop", False) else None
         return identity.owner_id, factory
+
+    def drive_token(request):
+        if not getattr(auth, "desktop", False):
+            return ""
+        return auth.drive_token(request.cookies.get(auth.cookie_name))
+    resolve.drive_token = drive_token
     return resolve
 
 

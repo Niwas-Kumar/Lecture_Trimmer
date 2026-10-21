@@ -4,8 +4,6 @@ import { api, Me, UpdateStatus } from "../api";
 /** App version, signed desktop updates and the support report. */
 export function HelpPanel({ me, onClose }: { me: Me; onClose: () => void }) {
   const [update, setUpdate] = useState<UpdateStatus | null>(null);
-  const [link, setLink] = useState("");
-  const [showLink, setShowLink] = useState(false);
   const [busy, setBusy] = useState("");
   const [message, setMessage] = useState("");
 
@@ -49,7 +47,7 @@ export function HelpPanel({ me, onClose }: { me: Me; onClose: () => void }) {
           <button className="ghost icon" onClick={onClose} aria-label="Close">✕</button>
         </div>
         <p className="muted small">
-          Lecture Trimmer v{me.app_version} · analysis {me.analysis_version} · speech: {me.speech}
+          Lecture Trimmer v{me.app_version}
         </p>
 
         <h3>Updates</h3>
@@ -68,20 +66,11 @@ export function HelpPanel({ me, onClose }: { me: Me; onClose: () => void }) {
                 </button>
               ) : (
                 <button className="primary small" disabled={!!busy}
-                        onClick={() => act("check", () => api.checkForUpdate(link.trim()).then((r) => r.message))}>
+                        onClick={() => act("check", () => api.checkForUpdate().then((r) => r.message))}>
                   {busy === "check" ? "Checking…" : "Check for updates"}
                 </button>
               )}
-              <button className="ghost small" onClick={() => setShowLink((v) => !v)}>
-                {update.link_saved ? "Change update link" : "Set update link"}
-              </button>
             </div>
-            {(showLink || !update.link_saved) && (
-              <label className="help-link">
-                Update link from the owner (latest.json)
-                <input value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://drive.google.com/…" spellCheck={false} />
-              </label>
-            )}
           </>
         ) : (
           <p className="muted small">This copy runs from source code, so it updates with the code itself. Installed desktop copies update here.</p>

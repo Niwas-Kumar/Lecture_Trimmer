@@ -41,6 +41,7 @@ APP_FILES = [
     "lecture_trimmer/media/cutter.py",
     "lecture_trimmer/media/transcriber.py",
     "lecture_trimmer/media/pauses.py",
+    "lecture_trimmer/media/speech_pieces.py",
     "lecture_trimmer/media/transcript_export.py",
     "lecture_trimmer/processing/__init__.py",
     "lecture_trimmer/processing/editor.py",

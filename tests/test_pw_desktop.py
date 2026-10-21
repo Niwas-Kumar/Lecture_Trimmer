@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -31,7 +32,8 @@ class Clock:
 
 class Kit:
     def __init__(self):
-        self._session = {"token": "", "expiry": 0}
+        self._sessions = {}
+        self._sessions_lock = threading.Lock()
         self.status = "allowed"
         self.calls = []
 
@@ -47,6 +49,10 @@ class Kit:
         self.calls.append(("generate", token, kwargs))
         return {"candidates": [{"finishReason": "STOP", "content": {
             "parts": [{"text": '{"ok":true}'}], "role": "model"}}]}
+
+    def gemini_native(self, token, **kwargs):
+        self.calls.append(("native", token, kwargs))
+        return {"ok": True, "result": {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "hi"}]}}]}}
 
 
 def settings():
@@ -69,6 +75,7 @@ class DesktopAuthTests(unittest.TestCase):
         flow_cookie, url = self.auth.begin_login()
         query = parse_qs(urlsplit(url).query)
         self.assertEqual(query["scope"], ["openid email"])
+        self.assertNotIn("access_type", query)
         self.assertEqual(query["code_challenge_method"], ["S256"])
         flow = self.auth.consume_flow(flow_cookie, query["state"][0])
         self.claims[name] = {"iss": "https://accounts.google.com", "aud": settings().client_id,
@@ -76,6 +83,31 @@ class DesktopAuthTests(unittest.TestCase):
             "nonce": flow["nonce"], "exp": 5000, **(overrides or {})}
         with patch.object(self.auth, "exchange_tokens", return_value={"id_token": name}):
             return self.auth.complete_login("code", flow)
+
+    def test_drive_token_follows_the_google_grant_and_refreshes(self):
+        def grant(name, tokens):
+            self.auth.scopes, self.auth.offline = "openid email https://www.googleapis.com/auth/drive.readonly", True
+            flow_cookie, url = self.auth.begin_login()
+            self.assertEqual(parse_qs(urlsplit(url).query)["access_type"], ["offline"])
+            flow = self.auth.consume_flow(flow_cookie, parse_qs(urlsplit(url).query)["state"][0])
+            self.claims[name] = {"iss": "https://accounts.google.com", "aud": settings().client_id, "email_verified": True,
+                                 "sub": name, "email": name + "@pw.live", "nonce": flow["nonce"], "exp": self.clock() + 5000}
+            with patch.object(self.auth, "exchange_tokens", return_value={"id_token": name, **tokens}):
+                return self.auth.complete_login("code", flow)
+        scope = "openid email https://www.googleapis.com/auth/drive.readonly"
+        cookie = grant("carol", {"access_token": "drive-1", "expires_in": 3600, "refresh_token": "r1", "scope": scope})
+        self.assertEqual(self.auth.drive_token(cookie), "drive-1")
+        self.clock.now += 3600
+        with patch.object(self.auth, "refresh_access_token", return_value={"access_token": "drive-2", "expires_in": 3600}) as refresh:
+            self.assertEqual(self.auth.drive_token(cookie), "drive-2")
+        refresh.assert_called_once_with("r1")
+        with patch.object(self.auth, "refresh_access_token", side_effect=RuntimeError("offline")):
+            self.clock.now += 3600
+            self.assertEqual(self.auth.drive_token(cookie), "")
+        # Drive unticked on the consent screen: signed in, but no token for updates.
+        unticked = grant("dave", {"access_token": "x", "expires_in": 3600, "scope": "openid email"})
+        self.assertEqual(self.auth.drive_token(unticked), "")
+        self.assertEqual(self.auth.drive_token("missing"), "")
 
     def test_file_type_and_loopback_are_strict(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):
@@ -204,8 +236,8 @@ class ProxyTests(unittest.TestCase):
 
     def test_supplied_adapter_cache_is_isolated_without_modifying_it(self):
         first, second = load_kit(), load_kit()
-        first._session["token"] = "first-account"
-        self.assertEqual(second._session["token"], "")
+        first._sessions["first-account"] = {"token": "pass", "expiry": 9999999999}
+        self.assertEqual(second._sessions, {})
         self.assertEqual(first.APP_NAME, "Lecture_Trimmer")
 
     def test_text_and_images_use_same_task_schema_and_proxy(self):
@@ -222,6 +254,10 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(schema["properties"]["ok"]["type"].upper(), "BOOLEAN")
         self.assertNotIn("responseJsonSchema", calls[0]["request"]["generationConfig"])
         self.assertEqual(base64.b64decode(calls[1]["request"]["contents"][0]["parts"][1]["inlineData"]["data"]), b"image")
+
+    def test_native_requests_use_the_unchanged_gemini_endpoint(self):
+        self.job.generate(model="gemini-3.5-transcribe-preview", request={"contents": []}, native=True)
+        self.assertEqual([call[0] for call in self.kit.calls if call[0] in {"generate", "native"}], ["native"])
 
     def test_proxy_errors_are_redacted_and_no_key_fallback_occurs(self):
         with patch.object(self.kit, "gemini_generate", side_effect=Exception("gemini proxy error 403: SECRET_TOKEN private")), \

@@ -70,13 +70,44 @@ class UpdateTests(unittest.TestCase):
             update.verify_manifest(env,self.public)
     def test_updates_do_not_interrupt_processing(self):
         with patch.object(update,'FROZEN',True), update.processing_guard():
-            self.assertIn('Finish',update.check_and_stage('https://example.org/release.json'))
+            self.assertIn('Finish',update.check_and_stage())
         self.assertFalse(update.busy())
     def test_drive_file_links_and_https_required(self):
         self.assertIn('export=download',update.download_url('https://drive.google.com/file/d/1234567890abc/view'))
         for link in ('http://example.com/file','file:///C:/data','https://drive.google.com/drive/folders/abc'):
             with self.assertRaises(update.UpdateError):
                 update.download_url(link)
+    def test_signed_in_downloads_read_drive_files_as_the_user(self):
+        calls = []
+        class Response:
+            def __init__(self, status):
+                self.status_code, self.is_redirect, self.headers = status, False, {}
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise RuntimeError(self.status_code)
+            def iter_content(self, size):
+                yield b'{"ok":1}'
+        def get(url, **kwargs):
+            calls.append((url, kwargs.get('headers') or {}))
+            return Response(403 if 'forbidden' in url else 200)
+        target = self.root / 'download.json'
+        link = 'https://drive.google.com/file/d/1234567890abc/view'
+        with patch('requests.get', get):
+            update.fetch(link, target, 1000, token='tok')
+            self.assertEqual(calls[-1][0], update.DRIVE_API + '1234567890abc?alt=media&supportsAllDrives=true')
+            self.assertEqual(calls[-1][1], {'Authorization': 'Bearer tok'})
+            self.assertEqual(target.read_bytes(), b'{"ok":1}')
+            update.fetch(link, target, 1000)  # No sign-in: the anonymous link, no header.
+            self.assertIn('export=download', calls[-1][0])
+            self.assertEqual(calls[-1][1], {})
+            with self.assertRaises(update.UpdateError) as denied:
+                update.fetch('https://drive.google.com/file/d/forbidden12345/view', target, 1000, token='tok')
+            self.assertIn('share the update folder', str(denied.exception))
+
     def test_failed_start_rolls_back_pointer_only(self):
         from tools.desktop_launcher import rollback
         state=self.root/'installed-state.json'

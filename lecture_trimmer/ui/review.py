@@ -4,8 +4,6 @@ Everything is computed from the saved analysis report, so old and new jobs can b
 reviewed without another AI request.
 """
 import html
-import re
-import unicodedata
 from pathlib import Path
 
 COLORS = {
@@ -17,12 +15,14 @@ COLORS = {
 ROLE_NAMES = {
     "concept": "Concept explanation", "illustration": "Example explaining a concept",
     "task": "Posed question / exercise", "task_doubt": "Doubt about a question",
-    "concept_doubt": "Concept doubt", "recap": "Recap", "off_topic": "Off-topic",
+    "concept_doubt": "Concept doubt", "recap": "Recap", "exam_strategy": "Exam strategy for this topic",
+    "agenda": "Today's agenda", "off_topic": "Off-topic",
     "logistics": "Logistics", "technical": "Technical issue", "waiting": "Waiting",
     "unclear": "Unclear",
 }
 CUT_NAMES = {"nonacademic": "unrelated talk", "logistics": "logistics", "waiting": "waiting",
-             "filler": "filler", "repetition": "repetition", "unintelligible": "unintelligible"}
+             "filler": "filler", "repetition": "repetition", "unintelligible": "unintelligible",
+             "attempt_wait": "waiting during the attempt"}
 LONG_CONCEPT_SECONDS = 12 * 60
 
 
@@ -33,18 +33,7 @@ def _clock(seconds):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def _tokens(text):
-    normalized = unicodedata.normalize("NFKC", text or "").casefold()
-    return [t for t in re.findall(r"[\wऀ-ॿ]+", normalized) if len(t) > 1]
-
-
-def evidence_found(evidence, text):
-    """True when most words of the quoted evidence occur in the passage (ASR-tolerant)."""
-    quote = _tokens(evidence)
-    if not quote:
-        return False
-    words = set(_tokens(text))
-    return sum(t in words for t in quote) / len(quote) >= 0.6
+from lecture_trimmer.analysis.lesson_classifier import evidence_found  # noqa: E402  (shared with validation)
 
 
 def _overlap(start, end, ranges):

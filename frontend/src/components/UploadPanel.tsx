@@ -305,7 +305,6 @@ export function UploadPanel({ videoTypes, onStarted }: { videoTypes: string[]; o
                     <option value="fast">Fast cuts (keyframes)</option>
                   </select>
                 </label>
-                <label className="check"><input type="checkbox" checked={options.visual_review} onChange={(e) => setOptions({ ...options, visual_review: e.target.checked })} />Review uncertain sections using video frames</label>
                 <label className="check"><input type="checkbox" checked={options.dry_run} onChange={(e) => setOptions({ ...options, dry_run: e.target.checked })} />Analyse only — skip video export</label>
                 <label className="check"><input type="checkbox" checked={options.fresh} onChange={(e) => setOptions({ ...options, fresh: e.target.checked })} />Start fresh — repeat speech recognition and analysis</label>
               </div>

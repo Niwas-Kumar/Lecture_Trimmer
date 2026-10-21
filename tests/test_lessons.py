@@ -212,6 +212,59 @@ class LessonValidationTests(unittest.TestCase):
             # Both rejected replies are kept for diagnosis.
             self.assertEqual(len(list((Path(directory) / "rejected_replies").glob("*.json"))), 2)
 
+    def _classify(self, source, mapped, respond, warnings=None):
+        with tempfile.TemporaryDirectory(dir=config.TEMP_DIR) as directory, \
+             patch.object(config, "TEMP_DIR", Path(directory)), \
+             patch("google.genai.Client", return_value=MagicMock()), \
+             patch.object(classifier, "_request", side_effect=respond):
+            return lessons.classify_activities(source, backend="gemini", warnings=warnings)
+
+    @staticmethod
+    def _batch(prompt):
+        data = json.loads(prompt.split("Activities to review:\n", 1)[1].split("\nFor an activity", 1)[0])
+        return [item["first_id"] for item in data]
+
+    def test_only_the_invalid_activity_of_a_rejected_batch_is_sent_again(self):
+        # Every rejected reply is billed: the valid activity is kept from the rejected
+        # reply and only the invalid one is asked about again, alone.
+        source = units(4)
+        mapped = LessonMap(activities=[activity(0, 1), activity(2, 3)])
+        seen = []
+        def respond(client, backend, prompt, system, schema):
+            if schema is LessonMap:
+                return mapped
+            seen.append(self._batch(prompt))
+            if len(seen[-1]) > 1:
+                return LessonEdits(activities=[edit(0), edit(2, cuts=[cut(5, 6)])])  # Cut outside activity 2.
+            return LessonEdits(activities=[edit(seen[-1][0])])
+        result = self._classify(source, mapped, respond)
+        self.assertEqual(seen, [[0, 2], [0, 2], [2]])
+        self.assertEqual(sorted(e.activity_id for e in result.edits), [0, 2])
+
+    def test_a_stubborn_activity_is_kept_for_review_instead_of_failing_the_lecture(self):
+        # The editor keeps stranding a 2 s fragment of activity 0 and never cuts the passage
+        # mapped nonacademic (4): after two rejections each, activity 0 keeps everything and
+        # activity 4 keeps its whole-activity cut, both flagged for review.
+        source = units(6, seconds=2)
+        mapped = LessonMap(activities=[activity(0, 1), activity(2, 3), activity(4, 5, ActivityKind.NONACADEMIC)])
+        seen, warnings = [], []
+        def respond(client, backend, prompt, system, schema):
+            if schema is LessonMap:
+                return mapped
+            seen.append(self._batch(prompt))
+            answers = {0: edit(0, cuts=[cut(0, 0)]), 2: edit(2), 4: edit(4)}
+            return LessonEdits(activities=[answers[first] for first in seen[-1]])
+        result = self._classify(source, mapped, respond, warnings=warnings)
+        self.assertEqual(seen, [[0, 2, 4], [0, 2, 4], [0], [0], [4], [4]])
+        edits = {e.activity_id: e for e in result.edits}
+        self.assertEqual(edits[0].cuts, [])
+        self.assertTrue(edits[0].review_required)
+        self.assertFalse(edits[2].review_required)
+        self.assertEqual([(c.first_id, c.last_id) for c in edits[4].cuts], [(4, 5)])
+        self.assertTrue(edits[4].review_required)
+        self.assertEqual(result[4].retention, Retention.NONACADEMIC)
+        self.assertEqual(len(warnings), 2)
+
     def test_mislabeled_wrapup_must_preserve_real_doubt_with_correct_category(self):
         source = units(5)
         source[0].text = "DPP solutions will arrive tomorrow."
@@ -261,9 +314,14 @@ class LessonValidationTests(unittest.TestCase):
             activity(2, 2, ActivityKind.QUESTIONS, depends_on=[0])])]
         lessons.validate_study_edits(LessonEdits(activities=reviewed), mapped, source)
         refined, edits = lessons.refine_activities(source, mapped, reviewed)
-        plans, _ = plan_activities(source, lessons.make_labels(source, refined, edits), 12, padding=0)
+        labels = lessons.make_labels(source, refined, edits)
+        plans, _ = plan_activities(source, labels, 12, padding=0, bridge_seconds=0)
         self.assertEqual(intervals(plans["questions"]), [(0, 2), (10, 12)])
         self.assertEqual(plans["theory"], [])
+        # With the default bridge, an 8-second poll between two kept parts is not worth a jump.
+        plans, context = plan_activities(source, labels, 12, padding=0)
+        self.assertEqual(intervals(plans["questions"]), [(0, 12)])
+        self.assertEqual(context["questions"]["bridged_seconds"], 8)
 
     def test_visual_review_flag_does_not_protect_clear_unrelated_passages(self):
         source = units(5)
@@ -274,7 +332,7 @@ class LessonValidationTests(unittest.TestCase):
         checked = lessons.validate_edits(edited, mapped, source)
         self.assertEqual([(c.first_id, c.last_id) for c in checked[0].cuts], [(3, 3)])
         labels = lessons.make_labels(source, mapped, checked)
-        planned, _ = plan_activities(source, labels, 50, padding=0)
+        planned, _ = plan_activities(source, labels, 50, padding=0, bridge_seconds=0)
         self.assertEqual(intervals(planned["theory"]), [(0, 30), (40, 50)])
 
 
@@ -286,7 +344,7 @@ class LessonPlanningTests(unittest.TestCase):
         edits = [edit(0, [cut(1, 1)], [0, 2]), edit(3, essential=[3, 4]),
                  edit(5, essential=[5]), edit(6, [cut(6, 7)])]
         labels = lessons.make_labels(source, mapped, edits)
-        planned, report = plan_activities(source, labels, 80, padding=0)
+        planned, report = plan_activities(source, labels, 80, padding=0, bridge_seconds=0)
         self.assertEqual(report["questions"]["required_context_activity_ids"], [0])
         self.assertEqual(report["theory"]["required_context_activity_ids"], [3])
         self.assertEqual(intervals(planned["questions"]), [(0, 10), (20, 50)])
@@ -499,11 +557,12 @@ class LessonRequestTests(unittest.TestCase):
             self.assertEqual(intervals(planned["questions"]), [(0, 1401)])
             self.assertEqual(report["questions"]["required_context_activity_ids"], [0])
 
-    def test_retry_reuses_validated_map_and_successful_edit_batches(self):
+    def test_a_rejected_single_activity_is_kept_for_review_and_the_analysis_is_saved(self):
+        # Two rejected replies for one activity used to fail the whole paid analysis; now
+        # that activity keeps everything, flagged for review, and the result is cached.
         source = units(200, seconds=1)
         mapped = LessonMap(activities=[activity(0, 99), activity(100, 199)])
         requests = {"map": 0, 0: 0, 100: 0}
-        fail_second_batch = True
         def respond(client, backend, prompt, system, schema):
             if schema is LessonMap:
                 requests["map"] += 1
@@ -511,22 +570,273 @@ class LessonRequestTests(unittest.TestCase):
             data = json.loads(prompt.split("Activities to review:\n", 1)[1].split("\nFor an activity", 1)[0])
             aid = data[0]["first_id"]
             requests[aid] += 1
-            if aid == 100 and fail_second_batch:
+            if aid == 100:
                 return LessonEdits(activities=[])  # Invalid on both bounded attempts.
             return LessonEdits(activities=[edit(aid)])
+        warnings = []
+        with tempfile.TemporaryDirectory(dir=config.TEMP_DIR) as directory,              patch.object(config, "TEMP_DIR", Path(directory)),              patch.object(config, "GEMINI_PARALLEL_REQUESTS", 1),              patch.object(lessons, "EDIT_BATCH_UNITS", 180),              patch("google.genai.Client", return_value=MagicMock()),              patch.object(classifier, "_request", side_effect=respond):
+            result = lessons.classify_activities(source, backend="gemini", warnings=warnings)
+            self.assertEqual(len(result), 200)
+            self.assertEqual(requests, {"map": 1, 0: 1, 100: 2})
+            kept = {e.activity_id: e for e in result.edits}[100]
+            self.assertEqual(kept.cuts, [])
+            self.assertTrue(kept.review_required)
+            self.assertEqual(len(warnings), 1)
+            self.assertEqual(len(list(Path(directory).glob("lessons_*.json"))), 1)
+            # A retry reuses the saved analysis instead of paying again.
+            lessons.classify_activities(source, backend="gemini")
+            self.assertEqual(requests, {"map": 1, 0: 1, 100: 2})
+
+
+class EditorRuleTests(unittest.TestCase):
+    """The v7 rules: bridge, attempt window, verified quotes, protected units, long splits."""
+
+    def test_cut_edges_move_inward_to_sentence_ends(self):
+        from lecture_trimmer.models import Word
+        from lecture_trimmer.processing.lesson_planner import fit_cut_to_sentences
+        def words(spec):
+            return [Word(start=t, end=t + .8, text=text) for t, text in spec]
+        # Kept "…ok." | cut "don't worry. all fine. In general" | kept "comparison is…"
+        spoken = words([(0, "ok."), (1, "don't"), (2, "worry."), (3, "all"), (4, "fine."), (5, "In"), (6, "general"),
+                        (7, "comparison"), (8, "is.")])
+        self.assertEqual(fit_cut_to_sentences(1, 7, spoken), (1, 4.8))  # Tail "In general" is kept.
+        # Kept side before the cut stopped mid-sentence: the cut starts after its end.
+        spoken = words([(0, "the"), (1, "answer"), (2, "is"), (3, "five."), (4, "okay"), (5, "bye."), (6, "Next")])
+        self.assertEqual(fit_cut_to_sentences(2, 6, spoken), (3.8, 6))  # "bye." already ends a sentence.
+        # A move longer than the limit leaves the editor's edge alone; no words, no change.
+        self.assertEqual(fit_cut_to_sentences(2, 6, spoken, limit=1.0), (2, 6))
+        self.assertEqual(fit_cut_to_sentences(2, 6, []), (2, 6))
+        # A cut inside one sentence has nothing left to remove.
+        self.assertIsNone(fit_cut_to_sentences(1, 3, words([(0, "a"), (1, "b"), (2, "c."), (3, "d")])))
+        # Edges at the activity boundary are not fitted.
+        spoken = words([(0, "ok."), (1, "don't"), (2, "worry."), (3, "In"), (4, "general")])
+        self.assertEqual(fit_cut_to_sentences(1, 5, spoken, fit_end=False), (1, 5))
+
+    def test_planner_keeps_the_clipped_start_of_a_sentence_after_a_cut(self):
+        from lecture_trimmer.models import Word
+        source = units(6, seconds=4)
+        mapped = [activity(0, 5)]
+        edits = [edit(0, [cut(2, 3)], essential=[0, 1, 4, 5])]
+        labels = lessons.make_labels(source, mapped, edits)
+        # Units 2-3 (8-16 s) are cut; the sentence "In general comparison…" starts at 14 s.
+        spoken = [Word(start=t, end=t + .5, text=w) for t, w in
+                  [(8, "don't"), (9, "worry."), (11, "all"), (12, "fine."), (14, "In"), (15, "general"),
+                   (16.5, "comparison"), (17.5, "is."), (20, "Next.")]]
+        plain, _ = plan_activities(source, labels, 24, padding=0, bridge_seconds=0)
+        fitted, report = plan_activities(source, labels, 24, padding=0, bridge_seconds=0, words=spoken)
+        self.assertEqual(intervals(plain["theory"]), [(0, 8), (16, 24)])
+        self.assertEqual(intervals(fitted["theory"]), [(0, 8), (12.5, 24)])
+        self.assertEqual(report["theory"]["sentence_kept_seconds"], 3.5)
+
+    def test_bridge_keeps_short_removable_stretches_only_between_kept_teaching(self):
+        from lecture_trimmer.processing.lesson_planner import bridge_short_gaps
+        from lecture_trimmer.models import KeepRange
+        ranges = [KeepRange(start=0, end=30), KeepRange(start=36, end=60), KeepRange(start=90, end=100),
+                  KeepRange(start=100, end=110)]
+        bridged, restored = bridge_short_gaps(ranges, 10)
+        self.assertEqual(intervals(bridged), [(0, 60), (90, 110)])
+        self.assertEqual(restored, 6)
+        # Nothing before the first or after the last range is ever restored.
+        self.assertEqual(intervals(bridge_short_gaps([KeepRange(start=5, end=9)], 10)[0]), [(5, 9)])
+        # A whole short waiting activity between two concepts is bridged in the planner.
+        source = units(5)
+        mapped = [activity(0, 1), activity(2, 2, ActivityKind.NONACADEMIC, role=ActivityRole.WAITING),
+                  activity(3, 4)]
+        edits = [edit(0, essential=[0, 1]), edit(2, [cut(2, 2, Retention.WAITING)]), edit(3, essential=[3, 4])]
+        labels = lessons.make_labels(source, mapped, edits)
+        plans, _ = plan_activities(source, labels, 50, padding=0, bridge_seconds=10)
+        self.assertEqual(intervals(plans["theory"]), [(0, 50)])
+        plans, _ = plan_activities(source, labels, 50, padding=0, bridge_seconds=6)
+        self.assertEqual(intervals(plans["theory"]), [(0, 20), (30, 50)])
+
+    def test_cut_density_restores_the_smallest_cuts_first(self):
+        from lecture_trimmer.processing.lesson_planner import limit_cut_density
+        from lecture_trimmer.models import KeepRange
+        # Five cuts in a 2-minute activity: the limit is three, so the two smallest go.
+        ranges = [KeepRange(start=0, end=20), KeepRange(start=22, end=40), KeepRange(start=55, end=70),
+                  KeepRange(start=71, end=90), KeepRange(start=104, end=110), KeepRange(start=113, end=120)]
+        limited, restored = limit_cut_density(ranges, [KeepRange(start=0, end=120)], per_10_min=6, minimum=3)
+        self.assertEqual(intervals(limited), [(0, 40), (55, 90), (104, 110), (113, 120)])
+        self.assertEqual(restored, 3)
+        untouched, _ = limit_cut_density(ranges[:3], [KeepRange(start=0, end=120)], per_10_min=6, minimum=3)
+        self.assertEqual(intervals(untouched), intervals(ranges[:3]))
+
+    def test_attempt_wait_is_exempt_from_the_cap_but_keeps_question_and_answer(self):
+        source = [Unit(id=0, start=0, end=8, text="Question: a ball returns in 10 s, find u. Answer in chat."),
+                  *[Unit(id=i, start=i * 8, end=(i + 1) * 8, text=f"Rahul A, Priya B, jaldi karo {i}") for i in range(1, 8)],
+                  Unit(id=8, start=64, end=72, text="Answer is option B, u = 50 m/s.")]
+        mapped = [activity(0, 8, ActivityKind.QUESTIONS)]
+        # 56 of 72 seconds is far above the 35% stage-2 cap; attempt_wait is still accepted.
+        checked = lessons.validate_edits(LessonEdits(activities=[edit(0, [cut(1, 7, Retention.ATTEMPT_WAIT)], [0, 8])]),
+                                         mapped, source)
+        self.assertEqual([(c.first_id, c.last_id) for c in checked[0].cuts], [(1, 7)])
+        plans, _ = plan_activities(source, lessons.make_labels(source, mapped, checked), 72, padding=0)
+        self.assertEqual(intervals(plans["questions"]), [(0, 8), (64, 72)])
+        # The same span as ordinary waiting is dropped by the cap, not failed.
+        capped = lessons.validate_edits(LessonEdits(activities=[edit(0, [cut(1, 7, Retention.WAITING)], [0, 8])]),
+                                        mapped, source)
+        self.assertEqual(capped[0].cuts, [])
+        # A window that would swallow the whole question is dropped, never exported empty.
+        whole = lessons.validate_edits(LessonEdits(activities=[edit(0, [cut(0, 8, Retention.ATTEMPT_WAIT)])]),
+                                       mapped, source)
+        self.assertEqual(whole[0].cuts, [])
+
+    def test_attempt_wait_outside_a_task_is_dropped(self):
+        source = units(4)
+        checked = lessons.validate_edits(LessonEdits(activities=[edit(0, [cut(1, 2, Retention.ATTEMPT_WAIT)])]),
+                                         [activity(0, 3)], source)
+        self.assertEqual(checked[0].cuts, [])
+
+    def test_quoted_task_statement_must_occur_in_its_activity(self):
+        source = units(4)
+        source[0].text = "A stone falls from 20 m. Find the impact speed."
+        source[2].text = "Now the homework poll, vote please."
+        good = TeachingActivity(first_id=0, last_id=1, role=ActivityRole.TASK, title="Impact speed", summary="Solved",
+                                evidence="stone falls from 20 m, find impact speed")
+        bad = TeachingActivity(first_id=2, last_id=3, role=ActivityRole.TASK, title="Train", summary="Solved",
+                               evidence="a train leaves the station at 40 km/h")
+        checked = lessons.validate_map(LessonMap(activities=[good, activity(2, 3)]), source)
+        self.assertFalse(checked[0].needs_visual_review)
+        # A question read from a slide may never be spoken: flag it, never fail the lecture.
+        flagged = lessons.validate_map(LessonMap(activities=[activity(0, 1), bad]), source)
+        self.assertTrue(flagged[1].needs_visual_review)
+        self.assertEqual(flagged[1].kind, ActivityKind.QUESTIONS)
+
+    def test_program_protects_corrections_values_and_speech_after_board_work(self):
+        source = units(6, seconds=6)
+        source[1].text = "Sorry, yeh minus hoga."
+        source[2].text = "[No reliable speech transcript; possible board work.]"
+        source[3].text = "So this is what the board shows."
+        source[4].text = "Theek hai? Samjhe? Chalo."
+        source[5].text = "Final value is 50 m/s."
+        task = [activity(0, 5, ActivityKind.QUESTIONS)]
+        self.assertEqual(lessons.protected_units(task, {u.id: u for u in source}), {1, 2, 3, 5})
+        proposed = [cut(1, 1, Retention.REPETITION), cut(3, 3, Retention.FILLER), cut(4, 4, Retention.FILLER),
+                    cut(5, 5, Retention.FILLER)]
+        checked = lessons.validate_edits(LessonEdits(activities=[edit(0, proposed, [0])]), task, source)
+        self.assertEqual([c.first_id for c in checked[0].cuts], [4])
+        # A value with a unit is protected inside a task only; a correction and the
+        # first words after board work everywhere.
+        self.assertEqual(lessons.protected_units([activity(0, 5)], {u.id: u for u in source}), {1, 2, 3})
+
+    def test_long_activity_is_split_once_and_kept_whole_when_the_reply_is_invalid(self):
+        source = units(240, seconds=5)  # 20 minutes
+        calls = []
+        def respond(client, backend, prompt, system, schema):
+            if schema is LessonMap:
+                calls.append(prompt)
+                if len(calls) == 1:
+                    return LessonMap(activities=[activity(0, 239, ActivityKind.QUESTIONS, role=ActivityRole.ILLUSTRATION)])
+                return LessonMap(activities=[activity(0, 119, role=ActivityRole.CONCEPT),
+                                             activity(120, 239, ActivityKind.QUESTIONS, depends_on=[0])])
+            data = json.loads(prompt.split("Activities to review:\n", 1)[1].split("\nFor an activity", 1)[0])
+            return LessonEdits(activities=[edit(item["first_id"]) for item in data])
         with tempfile.TemporaryDirectory(dir=config.TEMP_DIR) as directory, \
              patch.object(config, "TEMP_DIR", Path(directory)), \
-             patch.object(config, "GEMINI_PARALLEL_REQUESTS", 1), \
-             patch.object(lessons, "EDIT_BATCH_UNITS", 180), \
              patch("google.genai.Client", return_value=MagicMock()), \
              patch.object(classifier, "_request", side_effect=respond):
-            with self.assertRaises(ValueError):
-                lessons.classify_activities(source, backend="gemini")
-            self.assertEqual(list(Path(directory).glob("lessons_*.json")), [])
-            fail_second_batch = False
             result = lessons.classify_activities(source, backend="gemini")
-            self.assertEqual(len(result), 200)
-            self.assertEqual(requests, {"map": 1, 0: 1, 100: 3})
+        self.assertEqual([(a.first_id, a.last_id, a.kind) for a in result.activities],
+                         [(0, 119, ActivityKind.THEORY), (120, 239, ActivityKind.QUESTIONS)])
+        self.assertIn("Long activities to split", calls[1])
+        # A split that fails validation on both attempts keeps the original map.
+        warnings = []
+        kept = lessons.split_long_activities(
+            [activity(0, 239, ActivityKind.QUESTIONS, role=ActivityRole.TASK)], source,
+            lambda *a, **k: (_ for _ in ()).throw(ValueError("bad")), lambda w: "", warnings)
+        self.assertEqual([(a.first_id, a.last_id) for a in kept], [(0, 239)])
+        self.assertTrue(warnings)
+
+    def test_subject_packs_and_pause_rules_cover_new_streams(self):
+        from lecture_trimmer.analysis.subjects import detect_subject
+        self.assertEqual(detect_subject("Accountancy class 11", [])[0], "commerce")
+        self.assertEqual(detect_subject("Current affairs May", [])[0], "current_affairs")
+        self.assertEqual(detect_subject("Quant speed practice", []), ("aptitude", "speed_practice"))
+        drill = [Unit(id=i, start=i, end=i + 1, text="repeat after me: vocabulary, pronunciation, sanskrit shlok") for i in range(10)]
+        self.assertEqual(detect_subject("", drill)[0], "language")
+        self.assertEqual(config.pause_settings("balanced", "mathematics"), {"pause_min": 5.0, "pause_keep": 3.0})
+        self.assertEqual(config.pause_settings("balanced", "biology"), {"pause_min": 3.0, "pause_keep": 1.2})
+        self.assertEqual(config.pause_settings("aggressive", None), {"pause_min": 2.0, "pause_keep": 0.8})
+
+    def test_map_reply_cut_off_at_the_output_limit_shrinks_the_window_instead_of_failing(self):
+        from lecture_trimmer.integrations.pw_proxy import IncompleteResponse
+        source = units(1200, seconds=1)
+        windows = []
+        def respond(client, backend, prompt, system, schema):
+            if schema is LessonMap:
+                ids = [int(x) for x in json.loads("[" + ",".join(
+                    line.split("[unit_id=")[1].split("]")[0] for line in prompt.split("\n") if line.startswith("[unit_id=")) + "]")]
+                windows.append((ids[0], ids[-1]))
+                if len(ids) > 600:
+                    raise IncompleteResponse("MAX_TOKENS")  # 65k output tokens spent, JSON truncated
+                return LessonMap(activities=[activity(ids[0], ids[-1], continues_previous=ids[0] > 0)])
+            data = json.loads(prompt.split("Activities to review:\n", 1)[1].split("\nFor an activity", 1)[0])
+            return LessonEdits(activities=[edit(item["first_id"]) for item in data])
+        with tempfile.TemporaryDirectory(dir=config.TEMP_DIR) as directory, \
+             patch.object(config, "TEMP_DIR", Path(directory)), \
+             patch("google.genai.Client", return_value=MagicMock()), \
+             patch.object(classifier, "_request", side_effect=respond):
+            result = lessons.classify_activities(source, backend="gemini")
+        # The whole lecture, then its two halves; the fourth call is the long-section
+        # split, whose cut-off reply keeps the activity whole instead of failing.
+        self.assertEqual(windows, [(0, 1199), (0, 599), (600, 1199), (0, 1199)])
+        self.assertEqual([(a.first_id, a.last_id) for a in result.activities], [(0, 1199)])
+        self.assertIn("cut off", IncompleteResponse("MAX_TOKENS").public_message)
+
+    def test_fragmented_map_is_sent_back_and_cut_off_text_is_kept_for_diagnosis(self):
+        from lecture_trimmer.integrations.pw_proxy import keep_incomplete_reply, token_counts
+        source = units(120)
+        fragmented = LessonMap(activities=[activity(i, i) for i in range(120)])
+        with self.assertRaisesRegex(ValueError, "too fragmented"):
+            lessons.reject_fragmented(fragmented, source)
+        self.assertEqual(lessons.reject_fragmented(LessonMap(activities=[activity(0, 119)]), source).activities[0].last_id, 119)
+        payload = {"result": {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [
+            {"thought": True, "text": "private"}, {"text": '{"activities": [{"first_id": 0'}]}}],
+            "usageMetadata": {"promptTokenCount": 45619, "candidatesTokenCount": 60000, "thoughtsTokenCount": 5521}}}
+        self.assertEqual(token_counts(payload), "tokens prompt=45619 answer=60000 thinking=5521")
+        with tempfile.TemporaryDirectory(dir=config.TEMP_DIR) as directory, patch.object(config, "TEMP_DIR", Path(directory)):
+            path = keep_incomplete_reply(payload, "lecture-abc/../x")
+            self.assertTrue(path.name.startswith("incomplete_lecture-abcx_"))
+            self.assertEqual(path.read_text(encoding="utf-8"), '{"activities": [{"first_id": 0')
+
+    def test_incomplete_proxy_reply_names_its_finish_reason(self):
+        from lecture_trimmer.integrations.pw_proxy import IncompleteGeminiReply, parse_gemini_response
+        candidate = {"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "{\"activ"}]}}
+        with self.assertRaises(IncompleteGeminiReply) as caught:
+            parse_gemini_response({"candidates": [candidate]})
+        self.assertEqual(caught.exception.finish_reason, "MAX_TOKENS")
+        candidate["finishReason"] = "NOT A REAL REASON <token>"
+        with self.assertRaises(ValueError) as caught:
+            parse_gemini_response({"candidates": [candidate]})
+        self.assertIsNone(caught.exception.finish_reason)
+
+    def test_thinking_level_is_sent_and_dropped_when_a_model_rejects_it(self):
+        from google.genai import types
+        client = MagicMock()
+        rejected = Exception("bad field")
+        rejected.code = 400
+        good = MagicMock(parsed=LessonMap(activities=[]), text="{}")
+        client.models.generate_content.side_effect = [rejected, good]
+        with patch.object(config, "GEMINI_THINKING_LEVEL", "low"), patch.object(classifier, "_THINKING_REJECTED", set()):
+            classifier._request(client, "gemini", "prompt", "system", LessonMap)
+            first, second = [c.kwargs["config"] for c in client.models.generate_content.call_args_list]
+            self.assertEqual(first.thinking_config, types.ThinkingConfig(thinking_level="low"))
+            self.assertIsNone(second.thinking_config)
+            self.assertIn(config.GEMINI_MODEL, classifier._THINKING_REJECTED)
+
+    def test_exam_strategy_is_theory_and_the_agenda_is_dropped_unless_asked(self):
+        from lecture_trimmer.models import KIND_BY_ROLE
+        item = TeachingActivity(first_id=0, last_id=1, role=ActivityRole.EXAM_STRATEGY, title="t", summary="s")
+        self.assertEqual(item.kind, ActivityKind.THEORY)
+        self.assertEqual(KIND_BY_ROLE[ActivityRole.AGENDA], ActivityKind.NONACADEMIC)
+
+    def test_map_and_edit_passes_have_their_own_thinking_levels(self):
+        with (patch.object(config, "GEMINI_THINKING_LEVEL", "low"), patch.object(config, "GEMINI_EDIT_THINKING_LEVEL", "medium"),
+              patch.object(classifier, "_THINKING_REJECTED", set())):
+            self.assertEqual(classifier._thinking_config("gemini-x", LessonMap).thinking_level, "LOW")
+            self.assertEqual(classifier._thinking_config("gemini-x", LessonEdits).thinking_level, "MEDIUM")
+        with patch.object(config, "GEMINI_EDIT_THINKING_LEVEL", ""), patch.object(classifier, "_THINKING_REJECTED", set()):
+            self.assertIsNone(classifier._thinking_config("gemini-x", LessonEdits))
 
 
 if __name__ == "__main__":

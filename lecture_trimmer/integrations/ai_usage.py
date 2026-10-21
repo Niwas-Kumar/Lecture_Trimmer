@@ -44,6 +44,11 @@ class AIUsage:
                   "priced_requests": len(priced),
                   "reported_cost_inr": str(sum(priced, Decimal(0))) if priced or not calls else None,
                   "models": sorted({c["model"] for c in calls})}
+        by_model = {}
+        for c in calls:
+            if c["cost"] is not None:
+                by_model[c["model"]] = by_model.get(c["model"], Decimal(0)) + c["cost"]
+        result["cost_by_model_inr"] = {model: str(cost) for model, cost in sorted(by_model.items())}
         for name in ("input", "output"):
             values = [c[name] for c in calls if c[name] is not None]
             result[name + "_tokens"] = sum(values) if values or not calls else None

@@ -15,8 +15,9 @@ from lecture_trimmer.analysis.classifier import build_units, classify
 from lecture_trimmer.media.cutter import RENDER_VERSION, cut_and_join, keyframe_times, partition_plans, select_encoder, snap_to_keyframes
 from lecture_trimmer.processing.editor import build_keep_list, exclude_ranges, snap_to_speech
 from lecture_trimmer.models import KeepRange, Transcript
-from lecture_trimmer.media.transcriber import (BACKEND as SPEECH_BACKEND, fit_segments_to_source,
-                                               normalise_language, transcribe)
+from lecture_trimmer.media.transcriber import (BACKEND as SPEECH_BACKEND, PW_PIECES_VERSION, engine_model,
+                                               fit_segments_to_source, normalise_language, speech_engine,
+                                               transcribe)
 from lecture_trimmer.analysis.prompts import VERSION
 from lecture_trimmer.processing.job_control import check_cancelled, ProcessingCancelled
 
@@ -58,21 +59,36 @@ def snapshot_source(video, notify):
 _LEGACY_KEY_FIELDS = ["saaras:v4", None, "unknown", "auto", "large-v3-turbo"]
 
 
-def transcript_cache(video: Path, language: str | None) -> Path:
+def transcript_cache(video: Path, language: str | None, engine: str = SPEECH_BACKEND) -> Path:
     stat = video.stat()
-    signature = [str(video.resolve()), stat.st_size, stat.st_mtime_ns, SPEECH_BACKEND,
-                 normalise_language(language), config.GROQ_ASR_MODEL, *_LEGACY_KEY_FIELDS,
-                 os.getenv("WHISPER_MODEL_CPU", "large-v3-turbo" if config.FROZEN else "small")]
+    if engine == SPEECH_BACKEND:
+        signature = [str(video.resolve()), stat.st_size, stat.st_mtime_ns, SPEECH_BACKEND,
+                     normalise_language(language), config.GROQ_ASR_MODEL, *_LEGACY_KEY_FIELDS,
+                     os.getenv("WHISPER_MODEL_CPU", "large-v3-turbo" if config.FROZEN else "small")]
+    else:
+        signature = [str(video.resolve()), stat.st_size, stat.st_mtime_ns, engine,
+                     normalise_language(language), engine_model(engine), PW_PIECES_VERSION]
     digest = hashlib.sha256(json.dumps(signature).encode()).hexdigest()[:24]
     return config.TEMP_DIR / f"transcript_{digest}.json"
 
 
-def get_transcript(video: Path, language: str | None, fresh: bool, progress=None) -> Transcript:
+def saved_transcript(video: Path, language: str | None, engine: str) -> Path | None:
+    """The saved transcript to reuse: this engine's, else an earlier Groq one (already paid for)."""
+    for candidate in dict.fromkeys([engine, SPEECH_BACKEND]):
+        path = transcript_cache(video, language, candidate)
+        if path.exists():
+            return path
+    return None
+
+
+def get_transcript(video: Path, language: str | None, fresh: bool, progress=None, provider_session=None) -> Transcript:
     notify = progress or (lambda fraction, desc: logger.info(desc))
-    cache = transcript_cache(video, language)
-    if cache.exists() and not fresh:
+    engine = speech_engine(provider_session)
+    cache = transcript_cache(video, language, engine)
+    saved_path = None if fresh else saved_transcript(video, language, engine)
+    if saved_path:
         notify(0.1, "Using the saved transcript…")
-        saved = Transcript.model_validate_json(cache.read_text(encoding="utf-8"))
+        saved = Transcript.model_validate_json(saved_path.read_text(encoding="utf-8"))
         # Transcripts saved before segment timing was fitted to the source can overhang its end.
         return saved.model_copy(update={"segments": fit_segments_to_source(saved.segments, saved.duration)})
     with tempfile.TemporaryDirectory(prefix="audio_", dir=config.TEMP_DIR) as work:
@@ -81,7 +97,8 @@ def get_transcript(video: Path, language: str | None, fresh: bool, progress=None
                             progress=lambda f, desc: notify(.08 + .07*f, desc))
         notify(0.15, "Transcribing the lecture. Long recordings can take several minutes…")
         transcript = transcribe(wav, language, cache_dir=cache.with_suffix(''), use_cache=not fresh,
-                                progress=lambda f, desc: notify(None if f is None else .15 + .20*f, desc))
+                                progress=lambda f, desc: notify(None if f is None else .15 + .20*f, desc),
+                                provider_session=provider_session)
     staging = cache.with_name(f"{cache.name}.{uuid.uuid4().hex}.partial")
     try:
         staging.write_text(transcript.model_dump_json(indent=1), encoding="utf-8")
@@ -100,14 +117,16 @@ def plan_outputs(units, labels, transcript, duration, mode="balanced", *, min_ga
     if hasattr(labels, "activities"):
         from lecture_trimmer.processing.lesson_planner import plan_activities
         planned = plan_activities(units, labels, duration,
-            settings["edge_padding"] if padding is None else padding, combined_labels)[0]
+            settings["edge_padding"] if padding is None else padding, combined_labels,
+            bridge_seconds=settings["bridge_seconds"], words=getattr(transcript, "words", None))[0]
         if pauses:
             from lecture_trimmer.media.pauses import snap_to_pauses, tighten_pauses
+            pause_rule = config.pause_settings(mode, getattr(labels, "subject", None))
             for kind, ranges in planned.items():
                 ranges = snap_to_pauses(ranges, pauses)
                 if tighten:
-                    ranges, saved = tighten_pauses(ranges, pauses, min_pause=settings["pause_min"],
-                                                   keep=settings["pause_keep"])
+                    ranges, saved = tighten_pauses(ranges, pauses, min_pause=pause_rule["pause_min"],
+                                                   keep=pause_rule["pause_keep"])
                     if tightened is not None:
                         tightened[kind] = saved
                 planned[kind] = [KeepRange(start=max(0, r.start), end=min(duration, r.end))
@@ -304,16 +323,20 @@ def process_video(video: Path, *, outputs=None, mode="balanced", context="", lan
     try:
         try:
             stage_started = time.perf_counter()
-            reused_transcript = cache.exists() and not fresh
-            report["transcription"] = {"backend": SPEECH_BACKEND, "model": config.GROQ_ASR_MODEL,
-                                       "reused": reused_transcript}
+            engine = speech_engine(provider_session)
+            reused_path = None if fresh else saved_transcript(video, language, engine)
+            if reused_path is not None and reused_path != transcript_cache(video, language, engine):
+                engine = SPEECH_BACKEND  # An earlier Groq transcript is reused instead of paying again.
+            report["transcription"] = {"backend": engine, "model": engine_model(engine),
+                                       "reused": reused_path is not None}
             save_report()
             with gate("transcribe"):
-                transcript = get_transcript(video, language, fresh, progress=notify)
+                transcript = get_transcript(video, language, fresh, progress=notify,
+                                            provider_session=provider_session)
             report["timings"]["transcription_seconds"] = time.perf_counter()-stage_started
             from lecture_trimmer.media.transcript_export import write_transcript_files
             report['transcript_files'] = write_transcript_files(
-                transcript, job_dir, video_name=original.name, backend=SPEECH_BACKEND, model=config.GROQ_ASR_MODEL)
+                transcript, job_dir, video_name=original.name, backend=engine, model=engine_model(engine))
             save_report()
             notify(0.34, "Measuring pauses in the audio…")
             units = build_units(transcript, unit_seconds=config.MODES[mode]["unit_seconds"])
@@ -333,7 +356,7 @@ def process_video(video: Path, *, outputs=None, mode="balanced", context="", lan
             with gate("analyse"):
                 notify(0.35, "Identifying theory and complete question-solving sections…")
                 labels = classify(units, context=context, backend=classifier, mode=mode, use_cache=not fresh,
-                                  progress=lambda f, desc: notify(.35 + .2*f, desc),
+                                  progress=lambda f, desc: notify(None if f is None else .35 + .2*f, desc),
                                   warnings=report["warnings"], video=video, visual_review=visual_review,
                                   pauses=pause_markers(units, pauses),
                                   **({"provider_session": provider_session} if provider_session is not None else {})) if units else {}
@@ -375,7 +398,8 @@ def process_video(video: Path, *, outputs=None, mode="balanced", context="", lan
             from lecture_trimmer.processing.lesson_planner import plan_activities
             import statistics
             _, contexts = plan_activities(units, labels, duration,
-                config.MODES[mode]["edge_padding"] if padding is None else padding, combined_labels)
+                config.MODES[mode]["edge_padding"] if padding is None else padding, combined_labels,
+                bridge_seconds=config.MODES[mode]["bridge_seconds"], words=getattr(transcript, "words", None))
             report["activities"] = [a.model_dump(mode="json") for a in labels.activities]
             report["passage_edits"] = [e.model_dump(mode="json") for e in labels.edits]
             report["visual_evidence"] = labels.evidence

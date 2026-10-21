@@ -1,5 +1,6 @@
-"""Stage 2: speech-to-text with timestamps through Groq's hosted Whisper.
+"""Stage 2: speech-to-text with timestamps.
 
+Gemini Transcribe through PW (default with a PW sign-in) or Groq's hosted Whisper.
 Audio is uploaded in sections with bounded parallelism; completed sections are
 saved so a retry never repeats them. Word timestamps help place clean edit
 boundaries.
@@ -213,8 +214,217 @@ def transcribe_groq(wav: Path, language: str | None = None, *, cache_dir=None, u
     return Transcript(language=lang, duration=duration, segments=segments, words=words)
 
 
+# ------------------------------------------------------------------- pw transcribe
+PW_PIECES_VERSION = "pw-pieces-v2-native"
+_BCP47 = {"hi": ["hi-IN", "en-IN"], "en": ["en-IN"]}
+
+
+def _piece_pcm(wav: Path, piece) -> tuple[bytes, int]:
+    """The piece's source ranges back to back (16-bit mono PCM) and the sample rate."""
+    import wave
+    with wave.open(str(wav), "rb") as audio:
+        rate = audio.getframerate()
+        pcm = bytearray()
+        for start, end in piece.ranges:
+            audio.setpos(min(audio.getnframes(), int(start * rate)))
+            pcm += audio.readframes(max(0, int((end - start) * rate)))
+    return bytes(pcm), rate
+
+
+def _opus(pcm: bytes, rate: int) -> bytes:
+    """Small upload; Ogg stream serials are random, so never use these bytes as a cache key."""
+    import subprocess
+    result = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+                             "-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", "pipe:0",
+                             "-c:a", "libopus", "-b:a", "32k", "-f", "ogg", "pipe:1"],
+                            input=pcm, capture_output=True, timeout=60)
+    if result.returncode != 0 or not result.stdout:
+        raise RuntimeError("Could not prepare an audio piece for speech recognition")
+    return result.stdout
+
+
+def _transcribe_reply(payload):
+    """(text, words-or-None) from a Transcribe reply. Words appear only if PW passes them through."""
+    from lecture_trimmer.integrations.pw_proxy import IncompleteGeminiReply, _gemini_data
+    data = _gemini_data(payload)
+    if not isinstance(payload, dict) or payload.get("ok") is False or not data.get("candidates"):
+        raise ValueError("PW did not return a transcription")
+    candidate = data["candidates"][0] or {}
+    finish = candidate.get("finishReason", candidate.get("finish_reason"))
+    if finish not in {"STOP", None}:
+        raise IncompleteGeminiReply("Speech recognition returned an incomplete answer", finish)
+    texts, words = [], None
+    for part in ((candidate.get("content") or {}).get("parts") or []):
+        if isinstance(part, dict) and isinstance(part.get("text"), str) and part.get("thought") is not True:
+            texts.append(part["text"])
+        timing = isinstance(part, dict) and (part.get("audioTranscription") or part.get("audio_transcription"))
+        if isinstance(timing, dict) and isinstance(timing.get("words"), list):
+            words = (words or []) + timing["words"]
+    return "".join(texts).strip(), words
+
+
+def _seconds(value):
+    return float(str(value).rstrip("s"))
+
+
+def _piece_words(text, native, piece):
+    from lecture_trimmer.media.speech_pieces import place_words
+    if native:
+        try:
+            words = [Word(start=piece.to_source(_seconds(w.get("startOffset", w.get("start_offset")))),
+                          end=piece.to_source(_seconds(w.get("endOffset", w.get("end_offset")))),
+                          text=str(w.get("word", "")).strip())
+                     for w in native if str(w.get("word", "")).strip()]
+            if words and all(w.end > w.start for w in words):
+                return words
+        except (TypeError, ValueError, AttributeError):
+            logger.warning("Ignoring malformed word timings from speech recognition")
+    return place_words(text, piece)
+
+
+def transcribe_pw(wav: Path, language: str | None = None, *, provider_session, cache_dir=None,
+                  use_cache=True, progress=None) -> Transcript:
+    """Gemini Transcribe through PW, one request per stretch of speech between pauses."""
+    from lecture_trimmer.integrations.pw_proxy import ProxyCallError
+    from lecture_trimmer.media.pauses import measure_silences, silence_threshold
+    from lecture_trimmer.media.speech_pieces import plan_pieces, split_piece, stretch_pieces, words_to_segments
+    notify = progress or (lambda fraction, message: logger.info(message))
+    duration = probe_duration(wav)
+    notify(0.0, "Finding the speech in the lecture audio…")
+    silences = measure_silences(wav, duration, silence_threshold(wav, duration), 0.25)
+    pieces = plan_pieces([(p.start, p.end) for p in silences], duration,
+                         target=config.PW_ASR_PIECE_SECONDS, longest=config.PW_ASR_PIECE_MAX_SECONDS,
+                         squeeze=config.PW_ASR_SQUEEZE_SECONDS)
+    sent = sum(p.sent_seconds for p in pieces)
+    logger.info("PW speech: %d pieces, %.0fs of %.0fs audio sent", len(pieces), sent, duration)
+    if cache_dir:
+        cache_dir = Path(cache_dir)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    config_block = {"wordTimestamp": True, **({"languageCodes": _BCP47[language]} if language in _BCP47 else {})}
+    skipped = []
+
+    def send(piece):
+        check_cancelled()
+        pcm, rate = _piece_pcm(wav, piece)
+        saved = None
+        if cache_dir:
+            key = hashlib.sha256(pcm + json.dumps([PW_PIECES_VERSION, config.PW_ASR_MODEL, language]).encode()).hexdigest()
+            saved = cache_dir / f"{key}.json"
+            if use_cache and saved.exists():
+                try:
+                    data = json.loads(saved.read_text(encoding="utf-8"))
+                    return data["text"], data.get("words"), True
+                except (OSError, ValueError, KeyError):
+                    logger.warning("Ignoring invalid saved speech piece")
+        import base64
+        request = {"contents": [{"role": "user", "parts": [{"inline_data": {
+            "mime_type": "audio/ogg", "data": base64.b64encode(_opus(pcm, rate)).decode()}}]}],
+            "generationConfig": {"audioTranscriptionConfig": config_block}}
+        for attempt in range(3):
+            check_cancelled()
+            try:
+                text, words = _transcribe_reply(provider_session.generate(model=config.PW_ASR_MODEL, request=request,
+                                                                          native=True))
+                break
+            except ValueError as exc:
+                # One unreadable stretch must not fail the lecture; it becomes an untranscribed gap.
+                logger.warning("Speech piece at %.0fs not transcribed (%s)", piece.start,
+                               getattr(exc, "finish_reason", None) or type(exc).__name__)
+                skipped.append(piece.start)
+                return "", None, False
+            except ProxyCallError as exc:
+                # Short pieces are cheap: a timed-out one is simply sent again.
+                if exc.category != "timeout" or attempt == 2:
+                    raise
+                logger.warning("Speech piece at %.0fs timed out; retry %d/2", piece.start, attempt + 1)
+        if saved:
+            staging = saved.with_suffix(f".{uuid.uuid4().hex}.partial")
+            try:
+                staging.write_text(json.dumps({"text": text, "words": words}, ensure_ascii=False), encoding="utf-8")
+                staging.replace(saved)
+            finally:
+                staging.unlink(missing_ok=True)
+        return text, words, False
+
+    def sparse(piece, text):
+        return (piece.sent_seconds >= config.PW_ASR_SPARSE_MIN_SECONDS
+                and len(text.split()) < config.PW_ASR_MIN_WORDS_PER_SECOND * piece.sent_seconds)
+
+    def shorter(piece):
+        """A sparse piece's speech as shorter pieces, or [] when it cannot be cut further."""
+        if piece.sent_seconds > config.PW_ASR_RETRY_MAX_SECONDS:
+            parts = split_piece(piece, duration, target=config.PW_ASR_RETRY_SECONDS,
+                                longest=config.PW_ASR_RETRY_MAX_SECONDS, squeeze=config.PW_ASR_SQUEEZE_SECONDS)
+        else:
+            parts = stretch_pieces(piece, duration, longest=config.PW_ASR_STRETCH_MAX_SECONDS)
+        return parts if len(parts) > 1 else []
+
+    def run(batch, label):
+        """(text, words) for every piece of the batch, in order; requests go out in parallel."""
+        results, completed, reused, futures = {}, 0, 0, {}
+        pool = ThreadPoolExecutor(max_workers=config.PW_ASR_PARALLEL_REQUESTS)
+        try:
+            futures = {submit_with_context(pool, send, piece): index for index, piece in enumerate(batch)}
+            for future in as_completed(futures):
+                text, native, hit = future.result()
+                results[futures[future]] = (text, native)
+                completed += 1
+                reused += int(hit)
+                if completed % 10 == 0 or completed == len(batch):
+                    notify(completed / len(batch), f"{label}: {completed}/{len(batch)} pieces complete ({reused} reused).")
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+        return [results[index] for index in range(len(batch))]
+
+    heard, batch, rounds = [], pieces, 0
+    while batch:
+        rounds += 1
+        again = []
+        for piece, (text, native) in zip(batch, run(batch, "Transcribing audio" if rounds == 1 else "Transcribing again")):
+            # Most of the speech was left out of a sparse reply; the same stretch cut at its
+            # pauses comes back complete. Two more rounds at most, then the reply is kept.
+            parts = shorter(piece) if rounds < 3 and sparse(piece, text) else []
+            if parts:
+                again.extend(parts)
+            else:
+                heard.append((text, native, piece))
+        if again:
+            logger.info("Speech pieces with most words missing are sent again as %d shorter pieces", len(again))
+        batch = again
+    check_cancelled()
+    heard.sort(key=lambda item: item[2].start)
+    words = []
+    for text, native, piece in heard:
+        if text:
+            words.extend(_piece_words(text, native, piece))
+    words = normalise_word_timestamps(words, duration=duration)
+    segments = fit_segments_to_source(words_to_segments(words), duration)
+    if skipped:
+        logger.warning("%d speech pieces could not be transcribed and are treated as gaps", len(skipped))
+        if len(skipped) > max(3, len(pieces) // 5):
+            raise TranscriptionServiceError("Speech recognition returned unusable answers for much of this lecture. "
+                                            "Retry later; finished audio pieces are saved.")
+    logger.info("PW ASR: %d segments, %d words", len(segments), len(words))
+    return Transcript(language=language or "auto", duration=duration, segments=segments, words=words)
+
+
 # --------------------------------------------------------------------------- entry
 BACKEND = "groq"
+
+
+def speech_engine(provider_session=None) -> str:
+    """The engine this run uses: PW Transcribe needs a PW session, otherwise Groq."""
+    if config.SPEECH_ENGINE == "pw-transcribe" and provider_session is not None:
+        return "pw-transcribe"
+    return "groq"
+
+
+def engine_model(engine: str) -> str:
+    return config.PW_ASR_MODEL if engine == "pw-transcribe" else config.GROQ_ASR_MODEL
 
 _LANGUAGE_CODES = {
     "hindi": "hi", "english": "en", "bengali": "bn", "bangla": "bn", "tamil": "ta", "telugu": "te",
@@ -231,6 +441,10 @@ def normalise_language(language: str | None) -> str | None:
     return "or" if code == "od" else code
 
 
-def transcribe(wav: Path, language: str | None = None, *, cache_dir=None, use_cache=True, progress=None) -> Transcript:
+def transcribe(wav: Path, language: str | None = None, *, cache_dir=None, use_cache=True, progress=None,
+               provider_session=None) -> Transcript:
     check_cancelled()
+    if speech_engine(provider_session) == "pw-transcribe":
+        return transcribe_pw(wav, normalise_language(language), provider_session=provider_session,
+                             cache_dir=cache_dir, use_cache=use_cache, progress=progress)
     return transcribe_groq(wav, normalise_language(language), cache_dir=cache_dir, use_cache=use_cache, progress=progress)

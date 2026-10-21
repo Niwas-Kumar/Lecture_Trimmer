@@ -41,7 +41,11 @@ def payload(version, archive_url=''):
         for name in APP_FILES:
             data = (ROOT / source_for(name)).read_bytes()
             files[name] = hashlib.sha256(data).hexdigest()
-            bundle.writestr(name, data)
+            # Fixed entry timestamps: the same files give the same ZIP, so a rebuild does
+            # not change the hash signed into latest.json.
+            info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            bundle.writestr(info, data, compresslevel=9)
     release = {'version':version,'runtime':'1','files':files,
                'archive': {'url':archive_url, 'size':archive.stat().st_size,
                            'sha256':hashlib.sha256(archive.read_bytes()).hexdigest()}}
@@ -146,11 +150,21 @@ def main():
         for path in (ROOT / 'dist' / 'LectureTrimmer').rglob('*'):
             if path.is_file():
                 bundle.write(path, 'LectureTrimmer/' + path.relative_to(ROOT / 'dist' / 'LectureTrimmer').as_posix())
-    # A single installer EXE extracts the portable runtime once. Code updates skip that runtime.
-    subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--windowed','--onefile',
-                    '--name','LectureTrimmer-Setup', '--specpath', str(ROOT / 'build'), '--icon',str(ROOT / 'assets/lecture-trimmer.ico'), '--add-data',f'{portable};payload',
-                    str(ROOT / 'tools' / 'desktop_installer.py')], cwd=ROOT, check=True)
-    shutil.copy2(ROOT / 'dist' / 'LectureTrimmer-Setup.exe', release_dir / f'LectureTrimmer-{args.version}-Setup.exe')
+    # The installer is an Inno Setup package (uninstall entry, clean upgrades, closes a running
+    # app). Without the Inno compiler the older self-extracting installer is built instead.
+    iscc = next((path for path in (
+        Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs' / 'Inno Setup 6' / 'ISCC.exe',
+        Path(os.environ.get('ProgramFiles(x86)', '')) / 'Inno Setup 6' / 'ISCC.exe',
+        Path(os.environ.get('ProgramFiles', '')) / 'Inno Setup 6' / 'ISCC.exe') if path.is_file()), None)
+    if iscc:
+        subprocess.run([str(iscc), '/Qp', f'/DVersion={args.version}', f'/DDistDir={ROOT / "dist" / "LectureTrimmer"}',
+                        f'/DOutputDir={release_dir}', str(ROOT / 'tools' / 'LectureTrimmer.iss')], cwd=ROOT, check=True)
+    else:
+        print('Inno Setup not found; building the self-extracting installer instead.')
+        subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--windowed','--onefile',
+                        '--name','LectureTrimmer-Setup', '--specpath', str(ROOT / 'build'), '--icon',str(ROOT / 'assets/lecture-trimmer.ico'), '--add-data',f'{portable};payload',
+                        str(ROOT / 'tools' / 'desktop_installer.py')], cwd=ROOT, check=True)
+        shutil.copy2(ROOT / 'dist' / 'LectureTrimmer-Setup.exe', release_dir / f'LectureTrimmer-{args.version}-Setup.exe')
     print('Release created:', release_dir)
 
 if __name__ == '__main__':

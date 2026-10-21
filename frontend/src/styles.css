@@ -255,5 +255,4 @@ button.job-title { display: block; text-align: left; padding: 4px 0; overflow: h
 .help-panel h3 { margin: 10px 0 0; font-size: 14px; }
 .help-panel p { margin: 0; }
 .help-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.help-link { margin-top: 4px; }
 .help-message { padding: 8px 10px; border-radius: 8px; background: var(--surface-2); }

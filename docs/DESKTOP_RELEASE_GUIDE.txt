@@ -32,23 +32,20 @@ variable takes precedence. Planned: switch to Gemini 3.5 Transcribe through PW o
 Classification stays on Gemini 3.5 Flash through PW.
 
 UPDATE CHANNEL - ONE-TIME OWNER SETUP
-Your folder: https://drive.google.com/drive/folders/1d7fGM93tAx2YuUCjU5-RmxbyLxtr_zBT
-At the time of preparation this folder required sign-in for downloads.
-The desktop updater supports a publicly readable latest.json file and signed code ZIPs.
-Only release files need link-viewer access. Do not change the private authentication Sheet.
+Update folder: https://drive.google.com/drive/folders/1LakCbu3_U0Z9d2QZzEabu376tj05MHON
+The app downloads the two update files anonymously, so each must be shared as "Anyone with the
+link" (Viewer). They contain only signed application code: no keys, no user data. Google refuses
+to let this unverified app ask for Drive access at sign-in (tried 19 Oct 2026: sign-in was blocked
+outright), so PW-only sharing cannot work with the in-app updater. Do not share the folder itself.
 
-1. Upload LectureTrimmer-1.0.0-update.zip to the release folder.
-2. Make that release ZIP readable to anyone with its link, then copy its Drive FILE link.
-3. In PowerShell, from D:\PW Automations\Lecture_Trimmer, run:
-   python tools/build_desktop.py --version 1.0.0 --publish-existing --archive-url "PASTE_ZIP_FILE_LINK"
+1. Upload LectureTrimmer-<version>-update.zip to the update folder, share it as Anyone with the
+   link (Viewer), and copy its Drive FILE link.
+2. Run: python tools/build_desktop.py --version <version> --publish-existing --archive-url "PASTE_ZIP_FILE_LINK"
    This signs the existing ZIP's download link. It does not rebuild the ZIP you uploaded.
-4. Upload releases\1.0.0\latest.json. Give that release metadata file link-viewer access.
-5. Copy the latest.json FILE link (not the folder link). In the desktop app, expand Update settings,
-   paste the link, and click Check for updates. The app verifies the signature before saving it.
-   The setting is retained, so users do this only once.
-6. To preconfigure the link in future installers and remove that step for users:
-   python tools/build_desktop.py --version 1.0.0 --manifest-url "PASTE_LATEST_JSON_FILE_LINK"
-   This rebuilds the installer with the link; it does not publish or change Drive permissions.
+3. Upload releases\<version>\latest.json the same way and copy its FILE link (not the folder link).
+4. Build the installer with that link built in (users cannot enter an update link in the app;
+   since 1.2.2 the app only uses the link from its installer):
+   python tools/build_desktop.py --version <version> --manifest-url "PASTE_LATEST_JSON_FILE_LINK"
 
 FUTURE CODE / PROMPT / UI UPDATES
 1. Make and test the source changes. Choose a higher version, such as 1.0.1.
@@ -75,6 +72,15 @@ Detailed rotating local logs are at %LOCALAPPDATA%\LectureTrimmer\logs.
 Reports and output videos are under %LOCALAPPDATA%\LectureTrimmer\output.
 The app retains up to 200 diagnostic error records and about 10 MB of rotating app logs.
 The desktop-startup log is reset per start. Review any additional raw local files before sharing.
+
+INSTALLER (Inno Setup, since 1.2.0)
+tools/LectureTrimmer.iss builds LectureTrimmer-<version>-Setup.exe when Inno Setup 6 is installed
+(ISCC.exe under %LOCALAPPDATA%\Programs\Inno Setup 6 or Program Files (x86)); otherwise
+build_desktop.py falls back to the older self-extracting installer. The Inno installer: per-user,
+no admin rights, same folder as before (%LOCALAPPDATA%\Programs\LectureTrimmer), closes a running
+Lecture Trimmer before upgrading, removes LectureTrimmer-backup-* folders, adds the Windows
+"Installed apps" entry with Uninstall (lectures and settings in %LOCALAPPDATA%\LectureTrimmer are
+kept), Start menu + optional desktop shortcut. Silent install: Setup.exe /SILENT /CLOSEAPPLICATIONS.
 
 RELEASE LIMITATIONS
 The installer is not Authenticode-signed; Windows may show an unknown-publisher warning.

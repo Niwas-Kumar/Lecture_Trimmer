@@ -117,8 +117,7 @@ export const api = {
     request<{ upload_id: string; filename: string; size: number }>("/api/links", { method: "POST", body: JSON.stringify({ url }) }),
   uploadStatus: (id: string) => request<UploadStatus>(`/api/uploads/${id}`),
   updateStatus: () => request<UpdateStatus>("/api/update"),
-  checkForUpdate: (link: string) =>
-    request<{ message: string }>("/api/update/check", { method: "POST", body: JSON.stringify({ link }) }),
+  checkForUpdate: () => request<{ message: string }>("/api/update/check", { method: "POST" }),
   restartForUpdate: () => request<{ message: string }>("/api/update/restart", { method: "POST" }),
   supportReport: async () => {
     const response = await fetch("/api/support", { method: "POST", credentials: "same-origin" });
@@ -131,7 +130,6 @@ export interface UpdateStatus {
   installed: boolean;
   version: string;
   pending: string | null;
-  link_saved: boolean;
 }
 
 export interface UploadStatus {

@@ -182,8 +182,12 @@ class ApiTests(unittest.TestCase):
         download = self.client.get(f"/api/jobs/{job_ids[0]}/media/questions?download=1")
         self.assertIn("attachment", download.headers["content-disposition"])
         self.assertIn("l0_questions.mp4", download.headers["content-disposition"])
-        estimate = self.client.get("/api/estimate?seconds=7200").json()
+        with patch.object(config, "SPEECH_ENGINE", "groq"):
+            estimate = self.client.get("/api/estimate?seconds=7200").json()
         self.assertEqual(estimate["inr"], 40.0)  # Learned from the two finished lectures (₹20/hour).
+        with patch.object(config, "SPEECH_ENGINE", "pw-transcribe"):
+            estimate = self.client.get("/api/estimate?seconds=7200").json()
+        self.assertEqual(estimate["inr"], 96.0)  # Plus PW speech at the measured ₹28/hour.
 
     def test_transcript_files_are_listed_before_the_ai_analysis_finishes(self):
         from lecture_trimmer.server.jobs import Job
@@ -226,7 +230,8 @@ class ApiTests(unittest.TestCase):
     def test_updates_and_support_report(self):
         status = self.client.get("/api/update").json()
         self.assertEqual((status["installed"], status["pending"]), (False, None))  # tests run from source
-        checked = self.client.post("/api/update/check", json={"link": ""}, headers=self.origin).json()
+        self.assertNotIn("link_saved", status)
+        checked = self.client.post("/api/update/check", headers=self.origin).json()
         self.assertIn("runs from source", checked["message"])
         self.assertEqual(self.client.post("/api/update/check", json={}).status_code, 403)  # other sites
         with patch.object(self.scheduler, "busy", return_value=True):

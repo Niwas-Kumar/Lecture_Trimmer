@@ -88,7 +88,7 @@ export function App() {
           </span>
         </a>
         <div className="top-actions">
-          {me && <span className="muted small hide-narrow">v{me.app_version} · speech: {me.speech}</span>}
+          {me && <span className="muted small hide-narrow">v{me.app_version}</span>}
           <select className="theme" value={theme} onChange={(e) => setTheme(e.target.value)} aria-label="Theme">
             <option value="system">System theme</option>
             <option value="light">Light</option>

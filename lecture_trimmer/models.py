@@ -1,4 +1,5 @@
 """Data models shared across pipeline stages."""
+import os
 from enum import Enum
 from typing import List
 
@@ -46,6 +47,7 @@ class Retention(str, Enum):
     WAITING = "waiting"
     UNINTELLIGIBLE = "unintelligible"
     FILLER = "filler"
+    ATTEMPT_WAIT = "attempt_wait"    # name reading and countdowns while students attempt an MCQ
 
 
 class UnitLabel(BaseModel):
@@ -133,6 +135,8 @@ class ActivityRole(str, Enum):
     TASK_DOUBT = "task_doubt"          # a student's doubt about one specific exercise, and its answer
     CONCEPT_DOUBT = "concept_doubt"    # a standalone conceptual doubt, and its answer
     RECAP = "recap"                    # summary or revision of concepts
+    EXAM_STRATEGY = "exam_strategy"    # how THIS topic is examined: weightage, PYQs, traps
+    AGENDA = "agenda"                  # the teacher's outline of today's topics
     OFF_TOPIC = "off_topic"            # greetings, banter, motivation, unrelated stories or songs
     LOGISTICS = "logistics"            # schedule, homework submission, polls, platform, attendance
     TECHNICAL = "technical"            # microphone, screen or connection trouble
@@ -145,6 +149,10 @@ KIND_BY_ROLE = {
     ActivityRole.ILLUSTRATION: ActivityKind.THEORY,
     ActivityRole.RECAP: ActivityKind.THEORY,
     ActivityRole.CONCEPT_DOUBT: ActivityKind.THEORY,
+    ActivityRole.EXAM_STRATEGY: ActivityKind.THEORY,
+    # The agenda is orientation, not study; viewers read it as chatter. Kept only on request.
+    ActivityRole.AGENDA: ActivityKind.THEORY if os.getenv("TRIMMER_KEEP_AGENDA", "").lower() in {"1", "true", "yes"}
+    else ActivityKind.NONACADEMIC,
     ActivityRole.TASK: ActivityKind.QUESTIONS,
     ActivityRole.TASK_DOUBT: ActivityKind.QUESTIONS,
     ActivityRole.OFF_TOPIC: ActivityKind.NONACADEMIC,
@@ -160,12 +168,12 @@ class TeachingActivity(BaseModel):
     last_id: int = Field(description="Last inclusive transcript unit_id, NOT seconds")
     role: ActivityRole | None = Field(default=None, description="Required: what observably happens in this passage")
     evidence: str = Field(default="", description=(
-        "For task or task_doubt: the task statement quoted word-for-word from the transcript. "
-        "Otherwise a short quote that shows the role"))
+        "For task or task_doubt: the first sentence of the task statement quoted word-for-word "
+        "from the transcript, at most 25 words. Otherwise a quote of at most 12 words that shows the role"))
     # Hidden from the model's schema: the program derives the video category from the role.
     kind: SkipJsonSchema[ActivityKind] = ActivityKind.UNCERTAIN
-    title: str = Field(description="Specific learning goal or unrelated activity")
-    summary: str = Field(description="What this complete activity explains or solves")
+    title: str = Field(description="Specific learning goal or unrelated activity, a few words")
+    summary: str = Field(description="What this complete activity explains or solves, in one or two sentences")
     depends_on: List[int] = Field(default_factory=list, description="First unit IDs of earlier academic activities strictly necessary to understand this one")
     needs_visual_review: bool = Field(default=False, description="Speech alone is ambiguous, garbled, or relies on silent board work")
     continues_previous: bool = Field(default=False, description="Only the first activity in a window: continues the final activity from the preceding window")
@@ -189,6 +197,7 @@ class CutCategory(str, Enum):
     WAITING = "waiting"
     FILLER = "filler"
     REPETITION = "repetition"
+    ATTEMPT_WAIT = "attempt_wait"
 
 
 class PassageCut(BaseModel):

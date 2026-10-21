@@ -62,6 +62,39 @@ PACKS = {
         " or connection trouble is technical. Questions are coding problems and output-prediction MCQs.",
         ("code", "program", "function", "loop", "array", "variable", "python", "java", "compile",
          "algorithm", "output", "syntax", "string", "class", "object", "recursion", "database")),
+    "commerce": (
+        "Commerce, accountancy, business studies or economics numericals. 'Pass the journal entry',"
+        " 'prepare the ledger/trial balance', 'calculate depreciation/ratio' posed to students are tasks;"
+        " golden rules, formats and definitions are concept. Long silences are table or ledger writing"
+        " and belong to the surrounding activity. Case studies used to explain are illustrations.",
+        ("journal", "ledger", "debit", "credit", "balance sheet", "depreciation", "accountancy",
+         "accounts", "trial balance", "partnership", "goodwill", "shares", "debentures", "cash flow",
+         "ratio analysis", "business studies", "marketing", "management", "demand", "supply", "elasticity")),
+    "language": (
+        "Language class (Hindi, Sanskrit, English speaking, French and others). Drills ARE the lesson:"
+        " 'repeat after me', recitation, chanting a conjugation or vocabulary list, and role-play"
+        " dialogues are concept, never repetition or waiting. Grammar rules with example sentences are"
+        " concept with illustrations. Questions are translation, fill-in-the-blank and sentence-making"
+        " exercises posed to students.",
+        ("vocabulary", "pronunciation", "conjugation", "sandhi", "samas", "shabd", "vakya", "repeat after me",
+         "spoken english", "sanskrit", "shlok", "dhatu", "vyakaran", "vilom", "paryayvachi", "muhavare")),
+    "current_affairs": (
+        "Current affairs, general studies or UPSC/state-exam preparation. News discussion IS the"
+        " syllabus: an event, scheme, judgement, report or appointment and its background are concept."
+        " Linking it to a static topic is concept. Only talk with no exam link (sports banter, personal"
+        " views unrelated to the item) is off_topic. Questions are MCQs and answer-writing practice.",
+        ("current affairs", "upsc", "gs paper", "prelims", "mains", "scheme", "ministry", "supreme court",
+         "judgement", "summit", "report released", "index", "appointed", "bilateral", "editorial", "pib",
+         "yojana", "amendment", "bill passed", "ordinance")),
+    "aptitude": (
+        "Aptitude, quantitative ability, reasoning or data interpretation (SSC, banking, CAT, placement)."
+        " Many short questions follow one another; each question with its own statement is its own task."
+        " A shortcut or trick explained once and reused is concept and a dependency of the later tasks."
+        " A data set or passage followed by several questions is one task. Silent calculation is board work.",
+        ("percentage", "profit and loss", "time and work", "speed distance", "ratio", "average",
+         "simple interest", "compound interest", "mixture", "alligation", "syllogism", "coding decoding",
+         "blood relation", "seating arrangement", "data interpretation", "quant", "aptitude", "reasoning",
+         "shortcut", "trick")),
 }
 
 CLASS_TYPES = {
@@ -71,6 +104,10 @@ CLASS_TYPES = {
               ("doubt class", "doubt session", "doubt clearing")),
     "test_discussion": ("Test or paper discussion: each discussed question is a task; score talk and ranks are logistics.",
                         ("test discussion", "paper discussion", "pyq", "previous year", "solution discussion")),
+    "speed_practice": ("Speed practice: many short questions in a row, each its own task; the attempt window "
+                       "after each is attempt_wait; a trick shared across questions is concept.",
+                       ("speed practice", "rapid fire", "quick practice", "mock", "sprint", "practice session",
+                        "question practice", "dpp discussion")),
 }
 
 
@@ -83,6 +120,8 @@ def detect_subject(context, units):
     hint = (context or "").lower()
     for key in PACKS:
         if key.replace("_", " ") in hint or (key == "mathematics" and re.search(r"\bmaths?\b", hint)):
+            return key, _class_type(hint)
+        if key == "commerce" and re.search(r"\b(accountancy|accounts|business studies)\b", hint):
             return key, _class_type(hint)
     for key, (_, words) in PACKS.items():
         if _score(hint, words):

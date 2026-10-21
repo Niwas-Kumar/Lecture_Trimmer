@@ -10,6 +10,8 @@ const ROLE_NAMES: Record<string, string> = {
   task_doubt: "Doubt about a question",
   concept_doubt: "Concept doubt",
   recap: "Recap",
+  exam_strategy: "Exam strategy for this topic",
+  agenda: "Today's agenda",
   off_topic: "Off-topic",
   logistics: "Logistics",
   technical: "Technical issue",

@@ -11,7 +11,7 @@ from lecture_trimmer.integrations.pw_proxy import PWSession, load_kit
 class AccessRecoveryTests(unittest.TestCase):
     def kit(self, statuses):
         kit=MagicMock()
-        kit._session={}
+        kit._sessions={}
         kit._access_diagnostic={}
         kit.check_allowed_status.side_effect=statuses
         kit.new_task_id.return_value='test-job'
@@ -63,7 +63,7 @@ class AccessRecoveryTests(unittest.TestCase):
 
     def test_transport_failure_records_only_safe_diagnostics(self):
         kit=load_kit()
-        kit._session.update(token='private-token',expiry=9999999999)
+        kit._sessions['google-token']={'token':'private-token','expiry':9999999999}
         with patch.object(kit.requests,'post',side_effect=requests.Timeout('SECRET response/token')):
             self.assertEqual(kit.check_allowed_status('google-token'),'error')
         self.assertEqual(kit._access_diagnostic,{'category':'access_timeout','http_status':None})

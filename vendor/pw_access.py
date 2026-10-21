@@ -15,6 +15,8 @@ Usage logging model:
   - ALWAYS pass a task_id. It is the only thing tying a job's calls together;
     without one the job's volume cannot be totalled at all.
   - count = what THIS call processed. See CONNECT-TO-PW-PROXY.md section 6.
+  - filename = the user's input file (never a step name); input_unit = the
+    tool's Unit in the Key Map; no new input -> leave count blank.
   - Do not use client-side combined logging for normal AI calls.
 
 Everywhere a google_token is accepted you may pass either:
@@ -25,7 +27,9 @@ The kit automatically exchanges the Google token for a proxy-issued 7-day
 session pass, so long runs do not fail just because Google's token expires.
 """
 
+import hashlib
 import os
+import threading
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -67,17 +71,36 @@ def _resolve_token(google_token) -> str:
     return google_token() if callable(google_token) else google_token
 
 
-_session = {"token": "", "expiry": 0.0}
+# Session passes, keyed by the Google token that minted them.
+#
+# This was a single shared slot, which is correct for a desktop build — one
+# process, one user — and wrong the moment the app runs as a server. There, the
+# first user to sign in filled the slot and every later request reused THEIR
+# pass, so the proxy saw one identity for everybody: usage was billed to the
+# wrong person, and the app-wise allowlist answered for the cached user rather
+# than the caller. Observed in production, Sep 2026.
+_sessions: Dict[str, Dict[str, Any]] = {}
+_sessions_lock = threading.Lock()
+_MAX_SESSIONS = 500
+
+
+def _session_key(google_token: str) -> str:
+    return hashlib.sha256((google_token or "").encode("utf-8")).hexdigest()
 
 
 def _auth_token(google_token, force_new: bool = False) -> str:
-    """Return a cached 7-day proxy session pass, or mint one from Google."""
+    """Return this user's cached 7-day proxy session pass, or mint one."""
     import time
 
-    if not force_new and _session["token"] and time.time() < _session["expiry"] - 60:
-        return _session["token"]
-
     g = _resolve_token(google_token)
+    key = _session_key(g)
+
+    if not force_new:
+        with _sessions_lock:
+            hit = _sessions.get(key)
+            if hit and time.time() < hit["expiry"] - 60:
+                return hit["token"]
+
     try:
         r = requests.post(
             f"{PROXY_BASE_URL}/api/session",
@@ -89,8 +112,15 @@ def _auth_token(google_token, force_new: bool = False) -> str:
             data = r.json()
             token = data.get("session_token") or ""
             if token:
-                _session["token"] = token
-                _session["expiry"] = float(data.get("expires_at_ms") or 0) / 1000.0
+                with _sessions_lock:
+                    # Cheap bound: this is a cache, not a registry, and a
+                    # dropped entry only costs one extra mint.
+                    if len(_sessions) >= _MAX_SESSIONS:
+                        _sessions.clear()
+                    _sessions[key] = {
+                        "token": token,
+                        "expiry": float(data.get("expires_at_ms") or 0) / 1000.0,
+                    }
                 return token
     except Exception:
         pass
@@ -700,4 +730,49 @@ def gpt_image(
     _apply_task_context(payload, session, task_id)
     r = _post("/api/gpt/image", google_token, payload, _AI_TIMEOUT)
     _raise_proxy_error("gpt image", r)
+    return r.json()
+
+
+def gemini_native(
+    google_token,
+    *,
+    model: str,
+    request: dict,
+    filename: str = "",
+    input_unit: str = "",
+    count: Any = None,
+    task_id: str = "",
+    video_duration: str = "",
+    app: str = APP_NAME,
+    session: UsageSession = None,
+) -> dict:
+    """Call Gemini WITHOUT the OpenAI translation.
+
+    Use this when the request or reply needs Gemini-native fields that the
+    normal path cannot carry: tools (codeExecution, grounding),
+    audioTranscriptionConfig (word timestamps), safetySettings, speechConfig,
+    cachedContent. `request` is a native generateContent body and is sent
+    unchanged; `result` is the provider reply unchanged.
+
+    gemini_generate() remains correct for ordinary text and image prompts.
+    """
+    payload = {
+        "app": app,
+        "model": model,
+        "request": request,
+        "filename": filename,
+        "input_unit": input_unit,
+        "count": count,
+        "video_duration": video_duration,
+    }
+    _apply_task_context(payload, session, task_id)
+    request = _offload_media_parts(google_token, payload["app"], request)
+    payload["request"] = request
+    blob_url = _upload_large_json(google_token, payload["app"], request, "gemini native")
+    if blob_url:
+        payload.pop("request")
+        payload["request_blob_url"] = blob_url
+
+    r = _post("/api/gemini/native", google_token, payload, _AI_TIMEOUT)
+    _raise_proxy_error("gemini native", r)
     return r.json()
