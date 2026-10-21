@@ -68,7 +68,8 @@ class MessageTests(unittest.TestCase):
         from lecture_trimmer.analysis.lesson_classifier import StudyReviewRequired
         message = public_message(StudyReviewRequired("private transcript and IDs"))
         self.assertIn("No new videos were exported", message)
-        self.assertIn("selected-frame review", message)
+        self.assertIn("Retry the lecture", message)
+        self.assertNotIn("frame review", message)  # the option was removed from the upload screen
         self.assertNotIn("private transcript", message)
 
     def test_audio_preparation_error_explains_failure_without_raw_log(self):

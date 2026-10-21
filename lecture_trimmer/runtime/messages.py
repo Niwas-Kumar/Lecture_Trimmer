@@ -25,7 +25,7 @@ def public_message(exc) -> str:
         return "The AI service is unavailable. Please try again later."
     from lecture_trimmer.analysis.lesson_classifier import StudyReviewRequired
     if isinstance(exc, StudyReviewRequired):
-        return "Some teaching sections need another review. Enable selected-frame review and retry. No new videos were exported."
+        return "Some teaching sections need another review. Retry the lecture; if it happens again, send a support report. No new videos were exported."
     from lecture_trimmer.media.audio import AudioExtractionError
     if isinstance(exc, AudioExtractionError):
         return "We could not read this video's audio. Try another copy of the video."

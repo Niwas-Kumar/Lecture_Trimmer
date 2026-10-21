@@ -68,8 +68,8 @@ MIN_KEPT_PIECE = 5.0
 
 class StudyReviewRequired(ValueError):
     public_message = ("Some passages could not be separated reliably into study and unrelated content. "
-                      "No new videos were exported. Saved work is preserved. Enable selected-frame review "
-                      "or check the transcript language before retrying.")
+                      "No new videos were exported. Saved work is preserved. Check the transcript language "
+                      "and retry; if it happens again, send a support report.")
 
 
 class ActivityLabels(dict):
