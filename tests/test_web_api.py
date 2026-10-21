@@ -115,6 +115,33 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(scheduler.list("me"), [])
         scheduler.shutdown()
 
+    def test_new_videos_from_choices_use_only_the_render_slot_and_no_ai(self):
+        calls = []
+        def editor(report_path, choices, *, progress, on_result, owner_id, stage_gate):
+            with stage_gate("render"):
+                calls.append((report_path, choices))
+                progress(0.5, "making")
+            return {"status": "complete", "outputs": {"theory": {"status": "ready", "duration": 50, "path": "x"}}}
+        fake = FakePipeline(self.video, seconds=0.01)
+        sessions = []
+        scheduler = Scheduler(JobStore(self.root / "jobs"), runner=fake, editor=editor)
+        scheduler.attach_owner("me", lambda: sessions.append(1))
+        job = scheduler.submit("me", self.video, "l.mp4", {})
+        self.assertTrue(wait_until(lambda: job.status == "complete"))
+        self.assertIsNone(scheduler.remake("me", job.id, {"sections": {}}))  # no analysis report yet
+        job.report_path = str(self.root / "analysis.json")
+        opened = len(sessions)
+        self.assertIsNone(scheduler.remake("other", job.id, {}))
+        self.assertTrue(scheduler.remake("me", job.id, {"sections": {"5": "remove"}}))
+        self.assertTrue(wait_until(lambda: job.status == "complete" and calls))
+        self.assertEqual(calls, [(job.report_path, {"sections": {"5": "remove"}})])
+        self.assertEqual((fake.calls, len(sessions)), (1, opened))  # no new analysis, no PW session
+        self.assertEqual(job.outputs["theory"]["duration"], 50)
+        scheduler.retry("me", job.id)  # a retry starts again from the AI's plan
+        self.assertNotIn("choices", job.options)
+        self.assertTrue(wait_until(lambda: job.status == "complete" and fake.calls == 2))
+        scheduler.shutdown()
+
 
 def make_video(path, seconds=4):
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=size=160x90:rate=25:duration={seconds}",
@@ -188,6 +215,34 @@ class ApiTests(unittest.TestCase):
         with patch.object(config, "SPEECH_ENGINE", "pw-transcribe"):
             estimate = self.client.get("/api/estimate?seconds=7200").json()
         self.assertEqual(estimate["inr"], 96.0)  # Plus PW speech at the measured ₹28/hour.
+
+    def test_owner_choices_are_checked_then_queued(self):
+        from lecture_trimmer.server.jobs import Job
+        from tests.test_choices import report
+        folder = self.root / "output" / "done"
+        folder.mkdir(parents=True)
+        (folder / "analysis.json").write_text(json.dumps({**report(), "source": str(self.video)}), encoding="utf-8")
+        job = Job(id="d" * 32, owner="me", filename="done.mp4", input_path=str(self.video), options={},
+                  status="complete", report_path=str(folder / "analysis.json"))
+        self.scheduler.jobs[job.id] = job
+        review = self.client.get(f"/api/jobs/{job.id}/review").json()
+        self.assertTrue(review["editable"])
+        self.assertEqual(review["choices"], {"sections": {}, "restored_cuts": []})
+        url = f"/api/jobs/{job.id}/choices"
+        self.assertEqual(self.client.post(url, json={"choices": {}}).status_code, 403)  # other sites
+        bad = self.client.post(url, json={"choices": {"sections": {"99": "remove"}}}, headers=self.origin)
+        self.assertEqual(bad.status_code, 400)
+        made = []
+        self.scheduler.editor = lambda path, choices, **kw: made.append(choices) or {"status": "complete", "outputs": {}}
+        ok = self.client.post(url, json={"choices": {"sections": {"4": "theory"}, "restored_cuts": [[1, 0]]}},
+                              headers=self.origin)
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertTrue(wait_until(lambda: made))
+        self.assertEqual(made, [{"sections": {"4": "theory"}, "restored_cuts": [[1, 0]]}])
+        self.assertEqual(self.fake.calls, 0)  # the full pipeline never ran
+        self.who["owner"] = "someone else"
+        self.assertEqual(self.client.post(url, json={"choices": {}}, headers=self.origin).status_code, 404)
+        self.who["owner"] = "me"
 
     def test_transcript_files_are_listed_before_the_ai_analysis_finishes(self):
         from lecture_trimmer.server.jobs import Job

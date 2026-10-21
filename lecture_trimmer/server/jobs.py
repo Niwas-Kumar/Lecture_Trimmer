@@ -93,10 +93,12 @@ class JobStore:
 class Scheduler:
     """Owns every job's lifecycle. Thread-safe; the API only calls its methods."""
 
-    def __init__(self, store: JobStore, *, runner=None, limits=None, max_jobs=8):
+    def __init__(self, store: JobStore, *, runner=None, editor=None, limits=None, max_jobs=8):
+        from lecture_trimmer.processing.choices import remake_videos
         from lecture_trimmer.processing.pipeline import process_video
         self.store = store
         self.runner = runner or process_video
+        self.editor = editor or remake_videos
         self.limits = limits or stage_limits()
         self.gates = {name: threading.BoundedSemaphore(n) for name, n in self.limits.items()}
         self.pool = ThreadPoolExecutor(max_workers=max_jobs, thread_name_prefix="lecture-job")
@@ -171,8 +173,23 @@ class Scheduler:
             job.status, job.stage, job.fraction, job.message = "queued", "", 0.0, "Waiting in the queue"
             job.error = job.error_reference = None
             job.finished = None
+            job.options.pop("choices", None)  # a retry starts again from the AI's plan
             self._touch(job, force=True)
         self._start(job)
+        return job
+
+    def remake(self, owner, job_id, choices):
+        """Make the videos again with the owner's section choices (no AI request)."""
+        with self.lock:
+            job = self.get(owner, job_id)
+            if not job or job.status not in FINISHED or not job.report_path or not Path(job.input_path).is_file():
+                return None
+            job.options["choices"] = choices
+            job.status, job.stage, job.fraction, job.message = "queued", "", 0.0, "Waiting to make the new videos"
+            job.error = job.error_reference = None
+            job.finished = None
+            self._touch(job, force=True)
+        self._start(job, edit=True)
         return job
 
     def remove(self, owner, job_id):
@@ -197,15 +214,17 @@ class Scheduler:
             self._last_saved[job.id] = now
             self.store.save(job)
 
-    def _start(self, job):
+    def _start(self, job, edit=False):
         with self.lock:
             if job.id in self.cancel_events:
                 return
             event = threading.Event()
             self.cancel_events[job.id] = event
-            job.status, job.message = "queued", "Waiting in the queue"
+            job.status = "queued"
+            if not edit:
+                job.message = "Waiting in the queue"
             self._touch(job, force=True)
-        self.pool.submit(self._run, job, event)
+        self.pool.submit(self._run, job, event, edit)
 
     @contextmanager
     def _stage(self, job, name):
@@ -224,13 +243,13 @@ class Scheduler:
         finally:
             gate.release()
 
-    def _run(self, job, event):
+    def _run(self, job, event, edit=False):
         try:
             with cancellation_scope(event):
                 with self.lock:
                     job.started = job.started or time.time()
                     factory = self.session_factories.get(job.owner)
-                provider_session = factory() if factory else None
+                provider_session = factory() if factory and not edit else None
                 if provider_session is not None:
                     provider_session.ensure_allowed()
                     provider_session.filename = job.filename
@@ -250,14 +269,19 @@ class Scheduler:
                 options = job.options
                 from desktop_runtime.desktop_update import processing_guard
                 with processing_guard():
-                    result = self.runner(
-                        Path(job.input_path), outputs=options.get("outputs"), mode=options.get("mode", "balanced"),
-                        context=options.get("context", ""), language=options.get("language") or None,
-                        cut_style=options.get("cut_style", "smooth"), fresh=bool(options.get("fresh")),
-                        dry_run=bool(options.get("dry_run")), visual_review=bool(options.get("visual_review")),
-                        progress=progress, on_result=on_result, owner_id=job.owner,
-                        stage_gate=lambda name: self._stage(job, name),
-                        **({"provider_session": provider_session} if provider_session is not None else {}))
+                    if edit:
+                        result = self.editor(job.report_path, options.get("choices") or {}, progress=progress,
+                                             on_result=on_result, owner_id=job.owner,
+                                             stage_gate=lambda name: self._stage(job, name))
+                    else:
+                        result = self.runner(
+                            Path(job.input_path), outputs=options.get("outputs"), mode=options.get("mode", "balanced"),
+                            context=options.get("context", ""), language=options.get("language") or None,
+                            cut_style=options.get("cut_style", "smooth"), fresh=bool(options.get("fresh")),
+                            dry_run=bool(options.get("dry_run")), visual_review=bool(options.get("visual_review")),
+                            progress=progress, on_result=on_result, owner_id=job.owner,
+                            stage_gate=lambda name: self._stage(job, name),
+                            **({"provider_session": provider_session} if provider_session is not None else {}))
                 with self.lock:
                     self._absorb(job, result)
                     job.status = result.get("status") if result.get("status") in FINISHED else "complete"

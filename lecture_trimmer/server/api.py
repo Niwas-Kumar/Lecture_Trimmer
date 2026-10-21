@@ -19,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 
 import lecture_trimmer.config as config
 from lecture_trimmer.server import links
+from lecture_trimmer.server.jobs import FINISHED
 
 logger = logging.getLogger("trimmer")
 VIDEO_TYPES = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
@@ -316,6 +317,27 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
             raise HTTPException(409, "Only a finished lecture whose source is still saved can be retried.")
         return job.public()
 
+    @router.post("/jobs/{job_id}/choices")
+    async def remake_job(job_id: str, request: Request):
+        """Make the videos again with the owner's section choices; no AI request."""
+        same_origin(request)
+        owner = await run_in_threadpool(user, request)
+        job = owned_job(owner, job_id)
+        if job.status not in FINISHED:
+            raise HTTPException(409, "Wait until this lecture has finished.")
+        report = report_of(job)
+        if report.get("analysis_only") or not report.get("activities") or not report.get("outputs"):
+            raise HTTPException(409, "This lecture has no section decisions to change. Retry it first.")
+        from lecture_trimmer.processing.choices import clean_choices
+        try:
+            choices = clean_choices(report, (await request.json()).get("choices"))
+        except (ValueError, AttributeError) as exc:
+            raise HTTPException(400, str(exc) if isinstance(exc, ValueError) else "Invalid choices") from None
+        job = scheduler.remake(owner, job_id, choices)
+        if not job:
+            raise HTTPException(409, "The original lecture video is no longer saved, so new videos cannot be made.")
+        return job.public()
+
     @router.delete("/jobs/{job_id}")
     def remove_job(job_id: str, request: Request):
         same_origin(request)
@@ -336,6 +358,8 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
                 "removed": filtering.get("removed_seconds_by_reason", {}),
                 "dead_air": filtering.get("dead_air_shortened_seconds", {}),
                 "timings": report.get("timings", {}), "ai_usage": report.get("ai_usage"),
+                "choices": report.get("user_choices") or {"sections": {}, "restored_cuts": []},
+                "editable": bool(sections) and not report.get("analysis_only") and bool(report.get("outputs")),
                 "files": sorted(name for name in JOB_FILES if (Path(job.report_path).parent / name).is_file())}
 
     def media_path(job, kind):

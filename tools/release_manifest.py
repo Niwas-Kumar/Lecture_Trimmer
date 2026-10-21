@@ -44,6 +44,7 @@ APP_FILES = [
     "lecture_trimmer/media/speech_pieces.py",
     "lecture_trimmer/media/transcript_export.py",
     "lecture_trimmer/processing/__init__.py",
+    "lecture_trimmer/processing/choices.py",
     "lecture_trimmer/processing/editor.py",
     "lecture_trimmer/processing/job_control.py",
     "lecture_trimmer/processing/lesson_planner.py",

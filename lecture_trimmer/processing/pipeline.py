@@ -253,6 +253,35 @@ def save_complete_export(cache_root, key, out, duration, encoder):
         manifest_staging.unlink(missing_ok=True)
 
 
+def export_output(video, ranges, out, *, cut_style, encoder, progress, render_cache, completed_cache):
+    """Render one video (or reuse an identical verified one); returns its output fields."""
+    export_key = complete_export_key(video.stem, encoder, cut_style, ranges)
+    reused = reuse_complete_export(completed_cache, export_key, out)
+    if reused:
+        progress(1, "Reused the previously verified video")
+        item = dict(path=str(out.resolve()), duration=reused["duration"], status="ready",
+                    export_cache="reused", encoder=reused["encoder"])
+    else:
+        cut_and_join(video, ranges, out, style=cut_style, progress=progress,
+                     cache_dir=render_cache, encoder=encoder)
+        item = dict(path=str(out.resolve()), duration=probe_duration(out), status="ready",
+                    export_cache="not_reused")
+        if cut_style == "smooth":
+            try:
+                # Hardware rendering can fall back to software. Cache the
+                # actual encoder instead of claiming the requested encoder.
+                actual_encoder = _finished_export_encoder(out)
+                item["encoder"] = actual_encoder
+                actual_key = complete_export_key(video.stem, actual_encoder, cut_style, ranges)
+                save_complete_export(completed_cache, actual_key, out, item["duration"], actual_encoder)
+            except Exception:
+                # A cache write is an optimization, not a reason to hide a
+                # successfully validated output from its owner.
+                logger.warning("Could not cache completed export; the video is ready", exc_info=True)
+    item["audio_continuity"] = "passed" if cut_style == "smooth" else "not_checked_stream_copy"
+    return item
+
+
 def process_video(video: Path, *, outputs=None, mode="balanced", context="", language=None,
                   classifier=config.CLASSIFIER_BACKEND, cut_style="smooth",
                   fresh=False, dry_run=False, min_gap=None, padding=None,
@@ -458,30 +487,9 @@ def process_video(video: Path, *, outputs=None, mode="balanced", context="", lan
                         notify(0.55 + 0.4 * (i + fraction) / len(selected), f"{OUTPUT_TITLES[kind]} — {desc}")
                     item["status"] = "rendering"
                     save_report()
-                    export_key = complete_export_key(video.stem, encoder, cut_style, render_plans[kind])
-                    reused = reuse_complete_export(completed_cache, export_key, out)
-                    if reused:
-                        export_progress(1, "Reused the previously verified video")
-                        item.update(path=str(out.resolve()), duration=reused["duration"], status="ready",
-                                    export_cache="reused", encoder=reused["encoder"])
-                    else:
-                        cut_and_join(video, render_plans[kind], out, style=cut_style, progress=export_progress,
-                                     cache_dir=render_cache, encoder=encoder)
-                        item.update(path=str(out.resolve()), duration=probe_duration(out), status="ready",
-                                    export_cache="not_reused")
-                        if cut_style == "smooth":
-                            try:
-                                # Hardware rendering can fall back to software. Cache the
-                                # actual encoder instead of claiming the requested encoder.
-                                actual_encoder = _finished_export_encoder(out)
-                                item["encoder"] = actual_encoder
-                                actual_key = complete_export_key(video.stem, actual_encoder, cut_style, render_plans[kind])
-                                save_complete_export(completed_cache, actual_key, out, item["duration"], actual_encoder)
-                            except Exception:
-                                # A cache write is an optimization, not a reason to hide a
-                                # successfully validated output from its owner.
-                                logger.warning("Could not cache completed export; the video is ready", exc_info=True)
-                    item["audio_continuity"] = "passed" if cut_style == "smooth" else "not_checked_stream_copy"
+                    item.update(export_output(video, render_plans[kind], out, cut_style=cut_style, encoder=encoder,
+                                              progress=export_progress, render_cache=render_cache,
+                                              completed_cache=completed_cache))
                 except Exception as exc:
                     from lecture_trimmer.runtime.diagnostics import record_error
                     reference = record_error(exc, stage=f'export-{kind}', owner=owner_id)

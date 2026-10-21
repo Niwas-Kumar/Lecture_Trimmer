@@ -73,6 +73,15 @@ export interface Review {
   timings: Record<string, number>;
   ai_usage: { reported_cost_inr?: string; requests?: number; models?: string[] } | null;
   files: string[];
+  choices: Choices;
+  editable: boolean;
+}
+
+/** The owner's own changes: section id -> where it goes, and cuts put back as [section id, cut index]. */
+export type SectionChoice = "remove" | "theory" | "questions";
+export interface Choices {
+  sections: Record<string, SectionChoice>;
+  restored_cuts: [number, number][];
 }
 
 export class ApiError extends Error {
@@ -111,6 +120,8 @@ export const api = {
     request<{ batch: string; jobs: Job[] }>("/api/jobs", { method: "POST", body: JSON.stringify({ lectures, options }) }),
   cancel: (id: string) => request<Job>(`/api/jobs/${id}/cancel`, { method: "POST" }),
   retry: (id: string) => request<Job>(`/api/jobs/${id}/retry`, { method: "POST" }),
+  remake: (id: string, choices: Choices) =>
+    request<Job>(`/api/jobs/${id}/choices`, { method: "POST", body: JSON.stringify({ choices }) }),
   remove: (id: string) => request<{ ok: boolean }>(`/api/jobs/${id}`, { method: "DELETE" }),
   discardUpload: (id: string) => request<{ ok: boolean }>(`/api/uploads/${id}`, { method: "DELETE" }),
   addLink: (url: string) =>
@@ -143,8 +154,9 @@ export interface UploadStatus {
   downloading: boolean;
 }
 
-export const mediaUrl = (id: string, kind: OutputKind | "source", download = false) =>
-  `/api/jobs/${id}/media/${kind}${download ? "?download=1" : ""}`;
+/** `version` changes when the videos are made again, so the browser does not replay a cached copy. */
+export const mediaUrl = (id: string, kind: OutputKind | "source", download = false, version?: number | null) =>
+  `/api/jobs/${id}/media/${kind}?${download ? "download=1&" : ""}v=${Math.round(version ?? 0)}`;
 export const fileUrl = (id: string, name: string) => `/api/jobs/${id}/files/${name}`;
 
 /** Live job list; the browser reconnects automatically if the stream drops. */

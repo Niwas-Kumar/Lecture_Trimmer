@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, fileUrl, Job, mediaUrl, OutputKind, Review, Section } from "../api";
+import { api, Choices, fileUrl, Job, mediaUrl, OutputKind, Review, Section, SectionChoice } from "../api";
 import { KIND_LABEL, Timeline } from "../components/Timeline";
 import { clock, duration, elapsed, isActive, OUTPUT_TITLES, rupees, STATUS_TEXT } from "../format";
 
@@ -26,6 +26,11 @@ const FILE_NAMES: Record<string, string> = {
   "review.html": "Review page (offline)",
 };
 type Filter = "all" | "flagged" | Section["kind"];
+const NO_CHOICES: Choices = { sections: {}, restored_cuts: [] };
+/** Order-independent form, to tell whether the owner changed anything since the last videos. */
+const choiceKey = (c: Choices) =>
+  JSON.stringify([Object.entries(c.sections).sort(), c.restored_cuts.map((x) => x.join(":")).sort()]);
+const changeCount = (c: Choices) => Object.keys(c.sections).length + c.restored_cuts.length;
 
 export function LecturePage({ job, now, onBack }: { job: Job | undefined; now: number; onBack: () => void }) {
   const [review, setReview] = useState<Review | null>(null);
@@ -34,6 +39,9 @@ export function LecturePage({ job, now, onBack }: { job: Job | undefined; now: n
   const [current, setCurrent] = useState(0);
   const [selected, setSelected] = useState<number | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
+  const [draft, setDraft] = useState<Choices>(NO_CHOICES);
+  const [editMessage, setEditMessage] = useState("");
+  const [sending, setSending] = useState(false);
   const player = useRef<HTMLVideoElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -62,6 +70,48 @@ export function LecturePage({ job, now, onBack }: { job: Job | undefined; now: n
     filter === "all" ? true : filter === "flagged" ? s.checks.length > 0 : s.kind === filter,
   );
   const flagged = sections.filter((s) => s.checks.length).length;
+
+  // The owner's own choices start from what the last videos were made with.
+  const saved = review?.choices ?? NO_CHOICES;
+  useEffect(() => setDraft(review?.choices ?? NO_CHOICES), [review]);
+  const editable = !!review?.editable && !active;
+  const dirty = choiceKey(draft) !== choiceKey(saved);
+  const made = job ? Object.keys(job.outputs) : [];
+  const canTheory = made.includes("theory") || made.includes("combined");
+  const canQuestions = made.includes("questions") || made.includes("combined");
+  const restored = (id: number, i: number) => draft.restored_cuts.some(([s, c]) => s === id && c === i);
+  const changed = (s: Section) => s.id in draft.sections || draft.restored_cuts.some(([id]) => id === s.id);
+
+  function chooseSection(id: number, choice: SectionChoice | "") {
+    setDraft((d) => {
+      const sections = { ...d.sections };
+      if (choice) sections[id] = choice;
+      else delete sections[id];
+      // A removed section has no cuts left to put back.
+      const restored_cuts = choice === "remove" ? d.restored_cuts.filter(([s]) => s !== id) : d.restored_cuts;
+      return { sections, restored_cuts };
+    });
+  }
+
+  function toggleCut(id: number, i: number) {
+    setDraft((d) => ({
+      ...d,
+      restored_cuts: restored(id, i) ? d.restored_cuts.filter(([s, c]) => !(s === id && c === i)) : [...d.restored_cuts, [id, i]],
+    }));
+  }
+
+  async function makeVideos() {
+    if (!job || !window.confirm("Make the videos again with your changes? The current videos are replaced when the new ones are ready.")) return;
+    setSending(true);
+    setEditMessage("");
+    try {
+      await api.remake(job.id, draft);
+    } catch (e) {
+      setEditMessage(e instanceof Error ? e.message : "The new videos could not be started. Please retry.");
+    } finally {
+      setSending(false);
+    }
+  }
 
   useEffect(() => {
     // Scroll only the list: scrollIntoView would also move the page and pull the player out of view.
@@ -131,10 +181,10 @@ export function LecturePage({ job, now, onBack }: { job: Job | undefined; now: n
               </button>
             ))}
           </div>
-          <video key={tab} className="result-video" controls preload="metadata" src={mediaUrl(job.id, tab)} />
+          <video key={`${tab}-${job.finished}`} className="result-video" controls preload="metadata" src={mediaUrl(job.id, tab, false, job.finished)} />
           <div className="row-between">
             <span className="muted small">Saved on this computer. Download keeps a copy wherever you like.</span>
-            <a className="button primary" href={mediaUrl(job.id, tab, true)} download>
+            <a className="button primary" href={mediaUrl(job.id, tab, true, job.finished)} download>
               Download {OUTPUT_TITLES[tab].toLowerCase()}
             </a>
           </div>
@@ -145,6 +195,12 @@ export function LecturePage({ job, now, onBack }: { job: Job | undefined; now: n
         <div className="card-head">
           <h2>AI decisions</h2>
           <p className="muted">Each block is a part of the original lecture, coloured by the video it went into. Click any block or row to watch it.</p>
+          {editable && (
+            <p className="muted small">
+              Not happy with a decision? Choose where a section goes or put back a cut, then press <strong>Make new videos</strong>.
+              No AI cost: only the changed videos are made again.
+            </p>
+          )}
         </div>
         {(active ? sections.length === 0 : !review && !reviewError) && (
           <p className="muted">{active ? "Available once the AI analysis finishes." : "Loading…"}</p>
@@ -179,8 +235,8 @@ export function LecturePage({ job, now, onBack }: { job: Job | undefined; now: n
             </div>
             <div className="section-list" ref={listRef}>
               {shown.map((s) => (
+                <div key={s.id} className={`section-item ${editable && changed(s) ? "changed" : ""}`}>
                 <button
-                  key={s.id}
                   data-id={s.id}
                   className={`section-row ${s.kind} ${(selected ?? playing) === s.id ? "active" : ""}`}
                   onClick={() => seek(s.start, s.id)}
@@ -196,7 +252,7 @@ export function LecturePage({ job, now, onBack }: { job: Job | undefined; now: n
                     {s.evidence && <span className="quote small">“{s.evidence}”</span>}
                     {s.checks.map((c, i) => <span key={i} className="check small">⚠ {c}</span>)}
                     {s.notes.map((n, i) => <span key={i} className="note small">ℹ {n}</span>)}
-                    {s.cuts.map((c, i) => (
+                    {!(editable && s.kind !== "nonacademic") && s.cuts.map((c, i) => (
                       <span key={`c${i}`} className="cut-note small">
                         ✂ {clock(c.start)}–{clock(c.end)} removed as {c.category}{c.reason ? `: ${c.reason}` : ""}
                       </span>
@@ -206,8 +262,47 @@ export function LecturePage({ job, now, onBack }: { job: Job | undefined; now: n
                     </span>
                   </span>
                 </button>
+                {editable && (
+                  <div className="section-edit small">
+                    <label className="inline">
+                      Goes to
+                      <select value={draft.sections[s.id] ?? ""} onChange={(e) => chooseSection(s.id, e.target.value as SectionChoice | "")}>
+                        <option value="">AI choice ({KIND_LABEL[s.kind]})</option>
+                        {canTheory && <option value="theory">Theory</option>}
+                        {canQuestions && <option value="questions">Questions</option>}
+                        <option value="remove">Remove</option>
+                      </select>
+                    </label>
+                    {s.kind !== "nonacademic" && draft.sections[s.id] !== "remove" && s.cuts.map((c, i) => (
+                      <label key={i} className="check">
+                        <input type="checkbox" checked={restored(s.id, i)} onChange={() => toggleCut(s.id, i)} />
+                        <span>
+                          Put back ✂ {clock(c.start)}–{clock(c.end)} <span className="muted">({c.category}{c.reason ? `: ${c.reason}` : ""})</span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+                </div>
               ))}
             </div>
+            {editable && (dirty || changeCount(saved) > 0) && (
+              <div className="edit-bar">
+                <span className="small">
+                  {dirty ? `${changeCount(draft)} change(s) · not applied yet` : `${changeCount(saved)} change(s) applied to the videos`}
+                </span>
+                <div className="edit-actions">
+                  {dirty && <button className="ghost small" disabled={sending} onClick={() => setDraft(saved)}>Discard</button>}
+                  {changeCount(draft) > 0 && (
+                    <button className="ghost small" disabled={sending} onClick={() => setDraft(NO_CHOICES)}>Back to AI choice</button>
+                  )}
+                  <button className="primary small" disabled={!dirty || sending} onClick={makeVideos}>
+                    {sending ? "Starting…" : "Make new videos"}
+                  </button>
+                </div>
+                {editMessage && <p className="error-text small">{editMessage}</p>}
+              </div>
+            )}
           </>
         )}
       </section>

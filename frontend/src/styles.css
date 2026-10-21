@@ -232,6 +232,21 @@ button.job-title { display: block; text-align: left; padding: 4px 0; overflow: h
 .check { color: var(--warn-ink); }
 .note { color: var(--muted); }
 .cut-note { color: var(--muted); }
+/* The owner's own choices under each section, and the bar that makes the new videos. */
+.section-item { display: grid; gap: 0; border-radius: 10px; }
+.section-item .section-row { width: 100%; }
+.section-item.changed { outline: 2px dashed var(--primary); outline-offset: 1px; }
+.section-edit { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 6px 12px 8px 98px; }
+.section-edit label.inline { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.section-edit select { width: auto; padding: 4px 8px; font-size: 13px; }
+.section-edit label.check { font-size: 13px; }
+.edit-bar {
+  position: sticky; bottom: 0; z-index: 3; margin-top: 10px; padding: 10px 12px; border-radius: 10px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  background: var(--primary-soft); border: 1px solid var(--primary); box-shadow: var(--shadow);
+}
+.edit-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.edit-bar .error-text { flex-basis: 100%; margin: 0; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 12px; }
 .stats div { display: grid; gap: 2px; padding: 10px 12px; border-radius: 10px; background: var(--surface-2); }
 .files { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
@@ -245,6 +260,7 @@ button.job-title { display: block; text-align: left; padding: 4px 0; overflow: h
   .lecture-head { flex-direction: column; }
   .steps { grid-template-columns: repeat(2, 1fr); }
   .brand .small { display: none; }
+  .section-edit { padding-left: 12px; }
 }
 
 /* Help & updates */
