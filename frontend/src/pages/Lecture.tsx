@@ -42,6 +42,7 @@ export function LecturePage({ job, now, onBack }: { job: Job | undefined; now: n
   const [draft, setDraft] = useState<Choices>(NO_CHOICES);
   const [editMessage, setEditMessage] = useState("");
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const player = useRef<HTMLVideoElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -98,6 +99,18 @@ export function LecturePage({ job, now, onBack }: { job: Job | undefined; now: n
       ...d,
       restored_cuts: restored(id, i) ? d.restored_cuts.filter(([s, c]) => !(s === id && c === i)) : [...d.restored_cuts, [id, i]],
     }));
+  }
+
+  async function stop() {
+    if (!job || !window.confirm("Stop this lecture? Finished work is kept.")) return;
+    setStopping(true);
+    try {
+      await api.cancel(job.id);
+    } catch {
+      /* the live job list shows the real state */
+    } finally {
+      setStopping(false);
+    }
   }
 
   async function makeVideos() {
@@ -161,7 +174,10 @@ export function LecturePage({ job, now, onBack }: { job: Job | undefined; now: n
       {isActive(job) && (
         <section className="card">
           <div className="bar large"><span style={{ width: `${Math.round(job.fraction * 100)}%` }} /></div>
-          <p className="small">{job.message}</p>
+          <div className="row-between">
+            <p className="small">{job.message}</p>
+            <button className="ghost small" disabled={stopping} onClick={stop}>{stopping ? "Stopping…" : "Stop"}</button>
+          </div>
           <p className="muted small">You can close this page; processing continues and results appear here when ready.</p>
         </section>
       )}

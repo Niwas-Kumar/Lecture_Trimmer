@@ -137,6 +137,33 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(calls, [(job.report_path, {"sections": {"5": "remove"}})])
         self.assertEqual((fake.calls, len(sessions)), (1, opened))  # no new analysis, no PW session
         self.assertEqual(job.outputs["theory"]["duration"], 50)
+        # Stopping new videos keeps the lecture finished with its earlier videos.
+        def slow_editor(report_path, choices, *, progress, on_result, owner_id, stage_gate):
+            with stage_gate("render"):
+                for _ in range(300):
+                    check_cancelled()
+                    time.sleep(0.01)
+        scheduler.editor = slow_editor
+        scheduler.remake("me", job.id, {})
+        self.assertIsNone(job.started)  # the timer restarts for this run
+        self.assertTrue(wait_until(lambda: job.status == "running"))
+        scheduler.cancel("me", job.id)
+        self.assertTrue(wait_until(lambda: job.status == "complete" and job.finished))
+        self.assertIn("earlier videos are kept", job.message)
+        self.assertEqual(job.outputs["theory"]["duration"], 50)
+        # App closed while new videos were being made: reopening continues the edit, not a full run.
+        scheduler.editor = slow_editor
+        scheduler.remake("me", job.id, {"sections": {"5": "remove"}})
+        self.assertTrue(wait_until(lambda: job.status == "running"))
+        scheduler.shutdown()
+        calls.clear()
+        reopened = Scheduler(JobStore(self.root / "jobs"), runner=fake, editor=editor)
+        again = reopened.get("me", job.id)
+        self.assertEqual(again.status, "waiting")
+        reopened.attach_owner("me")
+        self.assertTrue(wait_until(lambda: again.status == "complete" and calls))
+        self.assertEqual((calls[0][1], fake.calls), ({"sections": {"5": "remove"}}, 1))
+        scheduler, job = reopened, again
         scheduler.retry("me", job.id)  # a retry starts again from the AI's plan
         self.assertNotIn("choices", job.options)
         self.assertTrue(wait_until(lambda: job.status == "complete" and fake.calls == 2))

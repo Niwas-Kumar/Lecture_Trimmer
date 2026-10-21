@@ -123,7 +123,8 @@ class Scheduler:
             waiting = [j for j in self.jobs.values() if j.owner == owner and j.status == "waiting"
                        and j.id not in self.cancel_events]
         for job in waiting:
-            self._start(job)
+            # Choices are cleared by a retry, so a job that still has them was making new videos.
+            self._start(job, edit="choices" in job.options and bool(job.report_path))
 
     # ---- queries --------------------------------------------------------
     def list(self, owner):
@@ -187,7 +188,7 @@ class Scheduler:
             job.options["choices"] = choices
             job.status, job.stage, job.fraction, job.message = "queued", "", 0.0, "Waiting to make the new videos"
             job.error = job.error_reference = None
-            job.finished = None
+            job.started = job.finished = None  # the timer shows this run, not the first analysis
             self._touch(job, force=True)
         self._start(job, edit=True)
         return job
@@ -289,7 +290,11 @@ class Scheduler:
                                    "failed": "Failed"}.get(job.status, "Done")
         except ProcessingCancelled:
             with self.lock:
-                job.status, job.message = "cancelled", "Stopped. Retry to resume from saved work."
+                if edit:
+                    # Earlier videos are replaced only once a new one is ready, so they are still there.
+                    job.status, job.message = "complete", "Stopped. The earlier videos are kept."
+                else:
+                    job.status, job.message = "cancelled", "Stopped. Retry to resume from saved work."
         except Exception as exc:
             from lecture_trimmer.runtime.diagnostics import record_error
             reference = getattr(exc, "diagnostic_reference", None) or record_error(exc, stage="job", owner=job.owner)
