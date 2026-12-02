@@ -9,7 +9,7 @@ import lecture_trimmer.config as config
 import lecture_trimmer.processing.pipeline as pipeline
 from lecture_trimmer.integrations.ai_usage import AIUsage
 from lecture_trimmer.models import Transcript, Segment, Unit, UnitLabel, Label
-from lecture_trimmer.integrations.pw_proxy import PWJob, ProxyCallError
+from lecture_trimmer.integrations.gateway import GatewayJob, ProxyCallError
 
 
 def billed(cost="0.125", text="OK"):
@@ -20,7 +20,7 @@ def billed(cost="0.125", text="OK"):
 
 class UsageTests(unittest.TestCase):
     def test_parallel_calls_are_counted_once_and_jobs_are_isolated(self):
-        job, other = PWJob(Mock(), "one"), PWJob(Mock(), "two")
+        job, other = GatewayJob(Mock(), "one"), GatewayJob(Mock(), "two")
         job.session.generate.return_value = billed("0.01")
         with ThreadPoolExecutor(max_workers=8) as pool:
             list(pool.map(lambda _: job.generate(model="gemini-test", request={}), range(40)))
@@ -33,7 +33,7 @@ class UsageTests(unittest.TestCase):
         self.assertNotIn("OK", json.dumps(usage))
 
     def test_invalid_generation_and_failed_retry_do_not_hide_cost(self):
-        job = PWJob(Mock(), "retry")
+        job = GatewayJob(Mock(), "retry")
         incomplete = billed("0.2")
         incomplete["result"]["candidates"][0]["finishReason"] = "MAX_TOKENS"
         job.session.generate.side_effect = [incomplete, ProxyCallError(400), billed("0.3")]
@@ -76,7 +76,7 @@ class UsageTests(unittest.TestCase):
                 segments=[Segment(start=0, end=12, text="Theory explanation")])
             unit = Unit(id=0, start=0, end=12, text="Theory explanation")
             labels = {0: UnitLabel(unit_id=0, label=Label.CORE_TEACHING, confidence=1, reason="fixture")}
-            job = PWJob(Mock(), "failed-job")
+            job = GatewayJob(Mock(), "failed-job")
             job.session.generate.return_value = billed("0.125")
             def fail(*args, **kwargs):
                 job.generate(model="gemini-test", request={})
@@ -94,7 +94,7 @@ class UsageTests(unittest.TestCase):
                 self.assertTrue(saved['transcript_files'])
                 self.assertTrue(all(Path(p).is_file() for p in saved['transcript_files']))
                 pipeline.transcript_cache(source, None).write_text(transcript.model_dump_json())
-                retry = PWJob(Mock(), "cached-job")
+                retry = GatewayJob(Mock(), "cached-job")
                 with patch.object(pipeline, "classify", return_value=labels):
                     result = pipeline.process_video(source, dry_run=True, provider_session=retry)
                 self.assertEqual(result["ai_usage"]["requests"], 0)

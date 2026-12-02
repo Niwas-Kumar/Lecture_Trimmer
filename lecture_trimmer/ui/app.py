@@ -1,7 +1,7 @@
 """Lecture Trimmer server: the studio interface at /studio, its /api, and sign-in for shared modes.
 
   python app.py                      this computer only (http://127.0.0.1:7860/)
-  python app.py --auth pw-desktop    Google desktop sign-in with PW access
+  python app.py --auth desktop    Google desktop sign-in with gateway access
   python app.py --auth google-sheet  private HTTPS hosting; see docs/AUTH_SETUP.md
 """
 import argparse
@@ -35,8 +35,8 @@ def _web_scheduler():
 
 
 def _speech_label():
-    if config.SPEECH_ENGINE == "pw-transcribe":
-        return "Gemini Transcribe via PW"
+    if config.SPEECH_ENGINE == "gateway-transcribe":
+        return "Gemini Transcribe via the gateway"
     return "Groq Whisper" if config.GROQ_API_KEY else "Groq key missing"
 
 
@@ -89,26 +89,26 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7860)
     parser.add_argument("--no-browser", action="store_true", help="start without opening a browser window")
-    parser.add_argument("--auth", choices=["local", "google-sheet", "pw-desktop"], default=os.getenv("TRIMMER_AUTH", "local"),
-                        help="pw-desktop uses Google desktop login and PW access; google-sheet is for HTTPS hosting")
+    parser.add_argument("--auth", choices=["local", "google-sheet", "desktop"], default=os.getenv("TRIMMER_AUTH", "local"),
+                        help="desktop uses Google desktop login and gateway access; google-sheet is for HTTPS hosting")
     args = parser.parse_args()
     import uvicorn
     from lecture_trimmer.server.api import mount_web, signed_in_resolver
     if not STUDIO.is_file():
         logger.warning("The studio interface is not built. Run: cd frontend && npm install && npm run build")
 
-    if args.auth == "pw-desktop":
+    if args.auth == "desktop":
         if args.host != "127.0.0.1":
-            parser.error("PW desktop mode requires --host 127.0.0.1.")
-        from lecture_trimmer.auth.pw_desktop_auth import DesktopAuthService, DesktopSettings, make_desktop_server
+            parser.error("Desktop mode requires --host 127.0.0.1.")
+        from lecture_trimmer.auth.desktop_auth import DesktopAuthService, DesktopSettings, make_desktop_server
         try:
             settings = DesktopSettings.from_file(config.PROJECT_ROOT, args.port)
             auth = DesktopAuthService(settings)
             server = make_desktop_server(settings, service=auth)
             mount_web(server, _web_scheduler(), resolve_user=signed_in_resolver(auth), base_url=settings.base_url,
-                      mode="pw-desktop", speech=_speech_label())
+                      mode="desktop", speech=_speech_label())
         except Exception as exc:
-            parser.error(f"PW desktop sign-in could not start ({type(exc).__name__}). Check docs/PW_DESKTOP_SETUP.md.")
+            parser.error(f"Desktop sign-in could not start ({type(exc).__name__}). Check docs/DESKTOP_SETUP.md.")
         if not args.no_browser:
             _open_browser_later(settings.base_url)
         # OAuth callback query strings contain a short-lived code. Do not log them.

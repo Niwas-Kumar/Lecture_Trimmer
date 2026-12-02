@@ -15,7 +15,7 @@ from lecture_trimmer.analysis.classifier import build_units, classify
 from lecture_trimmer.media.cutter import RENDER_VERSION, cut_and_join, keyframe_times, partition_plans, select_encoder, snap_to_keyframes
 from lecture_trimmer.processing.editor import build_keep_list, exclude_ranges, snap_to_speech
 from lecture_trimmer.models import KeepRange, Transcript
-from lecture_trimmer.media.transcriber import (BACKEND as SPEECH_BACKEND, PW_PIECES_VERSION, engine_model,
+from lecture_trimmer.media.transcriber import (BACKEND as SPEECH_BACKEND, GATEWAY_PIECES_VERSION, engine_model,
                                                fit_segments_to_source, normalise_language, speech_engine,
                                                transcribe)
 from lecture_trimmer.analysis.prompts import VERSION
@@ -69,7 +69,7 @@ def transcript_cache(video: Path, language: str | None, engine: str = SPEECH_BAC
                      os.getenv("WHISPER_MODEL_CPU", "large-v3-turbo" if config.FROZEN else "small")]
     else:
         signature = [str(video.resolve()), stat.st_size, stat.st_mtime_ns, engine,
-                     normalise_language(language), engine_model(engine), PW_PIECES_VERSION]
+                     normalise_language(language), engine_model(engine), GATEWAY_PIECES_VERSION]
     digest = hashlib.sha256(json.dumps(signature).encode()).hexdigest()[:24]
     return config.TEMP_DIR / f"transcript_{digest}.json"
 

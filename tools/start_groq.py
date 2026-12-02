@@ -37,7 +37,6 @@ def main():
         return
     environment = os.environ.copy()
     environment['GROQ_API_KEY'] = key
-    environment['PW_ASR_BACKEND'] = 'groq'  # read by installed copies released before speech became Groq-only
     data = Path(os.getenv('TRIMMER_DATA_DIR') or Path(os.environ['LOCALAPPDATA']) / 'LectureTrimmer')
     mutex_name = 'Local\\LectureTrimmer-' + hashlib.sha256(str(data).encode()).hexdigest()[:20]
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)

@@ -1,4 +1,4 @@
-"""PW Gemini Transcribe: pieces cut at pauses, words timed from them; no real AI requests."""
+"""Gateway Gemini Transcribe: pieces cut at pauses, words timed from them; no real AI requests."""
 import json
 import shutil
 import subprocess
@@ -64,13 +64,13 @@ class FakeSession:
         self.answer, self.requests = answer, []
 
     def generate(self, *, model, request, native=False):
-        assert native, "speech must use PW's native Gemini endpoint to keep word timings"
+        assert native, "speech must use the gateway's native Gemini endpoint to keep word timings"
         self.requests.append((model, request))
         return self.answer(request)
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
-class TranscribePWTests(unittest.TestCase):
+class TranscribeGatewayTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(dir=config.TEMP_DIR)
         self.addCleanup(folder.cleanup)
@@ -86,11 +86,11 @@ class TranscribePWTests(unittest.TestCase):
 
     def test_one_request_per_piece_timed_from_pauses_and_saved_for_retries(self):
         session = FakeSession(lambda request: reply("पहला वाक्य। दूसरा वाक्य"))
-        with patch.object(config, "PW_ASR_PIECE_SECONDS", 30.0), patch.object(config, "PW_ASR_SPARSE_MIN_SECONDS", 1e9):
-            transcript = transcriber.transcribe_pw(self.wav, "hi", provider_session=session, cache_dir=self.root / "saved")
+        with patch.object(config, "GATEWAY_ASR_PIECE_SECONDS", 30.0), patch.object(config, "GATEWAY_ASR_SPARSE_MIN_SECONDS", 1e9):
+            transcript = transcriber.transcribe_gateway(self.wav, "hi", provider_session=session, cache_dir=self.root / "saved")
         self.assertEqual(len(session.requests), 1)
         model, request = session.requests[0]
-        self.assertEqual(model, config.PW_ASR_MODEL)
+        self.assertEqual(model, config.GATEWAY_ASR_MODEL)
         self.assertEqual(request["generationConfig"]["audioTranscriptionConfig"]["languageCodes"], ["hi-IN", "en-IN"])
         self.assertEqual(request["contents"][0]["parts"][0]["inline_data"]["mime_type"], "audio/ogg")
         self.assertEqual(" ".join(s.text for s in transcript.segments), "पहला वाक्य। दूसरा वाक्य")
@@ -98,16 +98,16 @@ class TranscribePWTests(unittest.TestCase):
         self.assertTrue(all(w.end <= 3.3 or w.start >= 7.7 for w in transcript.words))
         self.assertLess(transcript.segments[0].end, 3.3)
         again = FakeSession(lambda request: self.fail("saved pieces must not be sent again"))
-        with patch.object(config, "PW_ASR_PIECE_SECONDS", 30.0), patch.object(config, "PW_ASR_SPARSE_MIN_SECONDS", 1e9):
-            reused = transcriber.transcribe_pw(self.wav, "hi", provider_session=again, cache_dir=self.root / "saved")
+        with patch.object(config, "GATEWAY_ASR_PIECE_SECONDS", 30.0), patch.object(config, "GATEWAY_ASR_SPARSE_MIN_SECONDS", 1e9):
+            reused = transcriber.transcribe_gateway(self.wav, "hi", provider_session=again, cache_dir=self.root / "saved")
         self.assertEqual(reused.segments, transcript.segments)
 
-    def test_native_word_timings_are_used_when_pw_passes_them_through(self):
+    def test_native_word_timings_are_used_when_the_gateway_passes_them_through(self):
         words = [{"word": "first", "startOffset": "0.5s", "endOffset": "1s"},
                  {"word": "second", "startOffset": "3.6s", "endOffset": "4s"}]
         session = FakeSession(lambda request: reply("first second", words))
-        with patch.object(config, "PW_ASR_PIECE_SECONDS", 30.0), patch.object(config, "PW_ASR_SPARSE_MIN_SECONDS", 1e9):
-            transcript = transcriber.transcribe_pw(self.wav, None, provider_session=session)
+        with patch.object(config, "GATEWAY_ASR_PIECE_SECONDS", 30.0), patch.object(config, "GATEWAY_ASR_SPARSE_MIN_SECONDS", 1e9):
+            transcript = transcriber.transcribe_gateway(self.wav, None, provider_session=session)
         self.assertNotIn("languageCodes", session.requests[0][1]["generationConfig"]["audioTranscriptionConfig"])
         first, second = transcript.words
         self.assertAlmostEqual(first.start, 0.5, places=2)
@@ -119,8 +119,8 @@ class TranscribePWTests(unittest.TestCase):
         # speech cut at its pauses comes back complete.
         answers = iter([reply("Yes."), reply("पहला वाक्य यहाँ है"), reply("दूसरा वाक्य यहाँ है")])
         session = FakeSession(lambda request: next(answers))
-        with patch.object(config, "PW_ASR_PIECE_SECONDS", 30.0), patch.object(config, "PW_ASR_SPARSE_MIN_SECONDS", 1.0), patch.object(config, "PW_ASR_PARALLEL_REQUESTS", 1):
-            transcript = transcriber.transcribe_pw(self.wav, None, provider_session=session)
+        with patch.object(config, "GATEWAY_ASR_PIECE_SECONDS", 30.0), patch.object(config, "GATEWAY_ASR_SPARSE_MIN_SECONDS", 1.0), patch.object(config, "GATEWAY_ASR_PARALLEL_REQUESTS", 1):
+            transcript = transcriber.transcribe_gateway(self.wav, None, provider_session=session)
         self.assertEqual(len(session.requests), 3)
         self.assertEqual(" ".join(w.text for w in transcript.words), "पहला वाक्य यहाँ है दूसरा वाक्य यहाँ है")
         self.assertTrue(all(w.end <= 3.3 for w in transcript.words[:4]))
@@ -129,26 +129,26 @@ class TranscribePWTests(unittest.TestCase):
     def test_a_stretch_that_cannot_be_cut_further_keeps_its_sparse_reply(self):
         answers = iter([reply("Yes."), reply("x"), reply("y")])
         session = FakeSession(lambda request: next(answers))
-        with patch.object(config, "PW_ASR_PIECE_SECONDS", 30.0), patch.object(config, "PW_ASR_SPARSE_MIN_SECONDS", 1.0), patch.object(config, "PW_ASR_PARALLEL_REQUESTS", 1):
-            transcript = transcriber.transcribe_pw(self.wav, None, provider_session=session)
+        with patch.object(config, "GATEWAY_ASR_PIECE_SECONDS", 30.0), patch.object(config, "GATEWAY_ASR_SPARSE_MIN_SECONDS", 1.0), patch.object(config, "GATEWAY_ASR_PARALLEL_REQUESTS", 1):
+            transcript = transcriber.transcribe_gateway(self.wav, None, provider_session=session)
         self.assertEqual(len(session.requests), 3)
         self.assertEqual([w.text for w in transcript.words], ["x", "y"])
 
     def test_an_unreadable_piece_becomes_a_gap_instead_of_failing(self):
         def answer(request):
             return {"ok": True, "result": {"candidates": [{"content": {"parts": []}, "finishReason": "RECITATION"}]}}
-        with (patch.object(config, "PW_ASR_PIECE_SECONDS", 2.0), patch.object(config, "PW_ASR_PIECE_MAX_SECONDS", 4.0)):
+        with (patch.object(config, "GATEWAY_ASR_PIECE_SECONDS", 2.0), patch.object(config, "GATEWAY_ASR_PIECE_MAX_SECONDS", 4.0)):
             calls = []
             def mixed(request):
                 calls.append(1)
                 return answer(request) if len(calls) == 1 else reply("ठीक है")
-            transcript = transcriber.transcribe_pw(self.wav, None, provider_session=FakeSession(mixed))
+            transcript = transcriber.transcribe_gateway(self.wav, None, provider_session=FakeSession(mixed))
         self.assertEqual(len(calls), 2)
         self.assertEqual([s.text for s in transcript.segments], ["ठीक है"])
 
-    def test_engine_choice_needs_a_pw_session(self):
-        with patch.object(config, "SPEECH_ENGINE", "pw-transcribe"):
-            self.assertEqual(transcriber.speech_engine(object()), "pw-transcribe")
+    def test_engine_choice_needs_a_gateway_session(self):
+        with patch.object(config, "SPEECH_ENGINE", "gateway-transcribe"):
+            self.assertEqual(transcriber.speech_engine(object()), "gateway-transcribe")
             self.assertEqual(transcriber.speech_engine(None), "groq")
         with patch.object(config, "SPEECH_ENGINE", "groq"):
             self.assertEqual(transcriber.speech_engine(object()), "groq")
@@ -161,11 +161,11 @@ class SavedTranscriptTests(unittest.TestCase):
             video = Path(folder) / "lecture.mp4"
             video.write_bytes(b"video")
             groq_path = pipeline.transcript_cache(video, "hi", "groq")
-            self.assertNotEqual(groq_path, pipeline.transcript_cache(video, "hi", "pw-transcribe"))
+            self.assertNotEqual(groq_path, pipeline.transcript_cache(video, "hi", "gateway-transcribe"))
             saved = Transcript(language="hi", duration=10, segments=[{"start": 0, "end": 2, "text": "saved"}])
             groq_path.write_text(saved.model_dump_json(), encoding="utf-8")
             try:
-                with (patch.object(config, "SPEECH_ENGINE", "pw-transcribe"),
+                with (patch.object(config, "SPEECH_ENGINE", "gateway-transcribe"),
                       patch.object(pipeline, "transcribe", side_effect=AssertionError("must not transcribe"))):
                     result = pipeline.get_transcript(video, "hi", False, provider_session=object())
                 self.assertEqual(result.segments[0].text, "saved")

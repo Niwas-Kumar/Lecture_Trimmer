@@ -336,7 +336,7 @@ def make_private_server(settings, *, service=None):
             return RedirectResponse(STUDIO_HOME, status_code=303)
         login_control = ('<form action="/auth/open-browser" method="post">'
                          '<button type="submit">Sign in with Google in your browser</button></form>'
-                         '<p>Use your approved @pw.live account. Google sign-in opens in your default browser.</p>'
+                         '<p>Use your approved Google account. Google sign-in opens in your default browser.</p>'
                          if auth.desktop else '<p><a href="/auth/login">Continue with Google</a></p>')
         from lecture_trimmer.ui.ui_style import login_page
         return HTMLResponse(login_page(login_control),

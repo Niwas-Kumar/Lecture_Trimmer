@@ -91,7 +91,7 @@ class MessageTests(unittest.TestCase):
         self.assertIn("support report", message)
 
     def test_dropped_ai_connection_says_finished_steps_are_saved(self):
-        from lecture_trimmer.integrations.pw_proxy import ProxyCallError
+        from lecture_trimmer.integrations.gateway import ProxyCallError
         self.assertIn("finished steps are saved", public_message(ProxyCallError(category="connection")))
 
 

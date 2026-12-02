@@ -1,4 +1,4 @@
-"""Desktop OAuth and PW transport boundaries; no live identities or model calls."""
+"""Desktop OAuth and gateway transport boundaries; no live identities or model calls."""
 import base64
 import contextlib
 import io
@@ -20,8 +20,8 @@ import lecture_trimmer.analysis.classifier as classifier
 import lecture_trimmer.config as config
 import lecture_trimmer.analysis.lesson_classifier as lesson_classifier
 from lecture_trimmer.models import ActivityEdit, ActivityKind, ActivityRole, LessonEdits, LessonMap, TeachingActivity, Unit
-from lecture_trimmer.auth.pw_desktop_auth import DesktopAuthService, DesktopSettings, make_desktop_server
-from lecture_trimmer.integrations.pw_proxy import PWSession, ProxyCallError, load_kit
+from lecture_trimmer.auth.desktop_auth import DesktopAuthService, DesktopSettings, make_desktop_server
+from lecture_trimmer.integrations.gateway import GatewaySession, ProxyCallError, load_kit
 
 
 class Clock:
@@ -67,9 +67,10 @@ class DesktopAuthTests(unittest.TestCase):
         def factory(token, **kwargs):
             kit = Kit()
             self.kits.append(kit)
-            return PWSession(token, kit=kit, **kwargs)
+            return GatewaySession(token, kit=kit, **kwargs)
         self.auth = DesktopAuthService(settings(), clock=self.clock,
-            token_verifier=lambda token: self.claims[token], proxy_factory=factory)
+            token_verifier=lambda token: self.claims[token], proxy_factory=factory,
+            allowed_domain="example.org")
 
     def login(self, name="alice", *, email=None, overrides=None):
         flow_cookie, url = self.auth.begin_login()
@@ -79,7 +80,7 @@ class DesktopAuthTests(unittest.TestCase):
         self.assertEqual(query["code_challenge_method"], ["S256"])
         flow = self.auth.consume_flow(flow_cookie, query["state"][0])
         self.claims[name] = {"iss": "https://accounts.google.com", "aud": settings().client_id,
-            "email_verified": True, "sub": name, "email": email or name + "@pw.live",
+            "email_verified": True, "sub": name, "email": email or name + "@example.org",
             "nonce": flow["nonce"], "exp": 5000, **(overrides or {})}
         with patch.object(self.auth, "exchange_tokens", return_value={"id_token": name}):
             return self.auth.complete_login("code", flow)
@@ -91,7 +92,7 @@ class DesktopAuthTests(unittest.TestCase):
             self.assertEqual(parse_qs(urlsplit(url).query)["access_type"], ["offline"])
             flow = self.auth.consume_flow(flow_cookie, parse_qs(urlsplit(url).query)["state"][0])
             self.claims[name] = {"iss": "https://accounts.google.com", "aud": settings().client_id, "email_verified": True,
-                                 "sub": name, "email": name + "@pw.live", "nonce": flow["nonce"], "exp": self.clock() + 5000}
+                                 "sub": name, "email": name + "@example.org", "nonce": flow["nonce"], "exp": self.clock() + 5000}
             with patch.object(self.auth, "exchange_tokens", return_value={"id_token": name, **tokens}):
                 return self.auth.complete_login("code", flow)
         scope = "openid email https://www.googleapis.com/auth/drive.readonly"
@@ -139,7 +140,7 @@ class DesktopAuthTests(unittest.TestCase):
         self.assertIsNone(self.auth.current_user(alice))
         with self.assertRaises(PermissionError):
             alice_job.ensure_allowed()
-        self.assertEqual(self.auth.current_user(bob).email, "bob@pw.live")
+        self.assertEqual(self.auth.current_user(bob).email, "bob@example.org")
         self.kits[1].status = "denied"
         self.clock.now += 61
         self.assertIsNone(self.auth.current_user(bob))
@@ -164,7 +165,7 @@ class DesktopAuthTests(unittest.TestCase):
         self.addCleanup(scheduler.shutdown)
         with patch.object(config, "DATA_ROOT", Path(work)), patch.object(config, "OUTPUT_DIR", Path(work) / "output"):
             mount_web(server, scheduler, resolve_user=signed_in_resolver(self.auth), base_url=settings().base_url,
-                      mode="pw-desktop")
+                      mode="desktop")
         return server
 
     def test_studio_and_api_are_served_behind_desktop_sign_in(self):
@@ -179,7 +180,7 @@ class DesktopAuthTests(unittest.TestCase):
                 self.assertEqual(page.status_code, 200)
                 self.assertIn('<div id="root">', page.text)
                 me = client.get("/api/me")
-                self.assertEqual((me.status_code, me.json()["mode"]), (200, "pw-desktop"))
+                self.assertEqual((me.status_code, me.json()["mode"]), (200, "desktop"))
                 # Cross-site requests cannot start uploads with the user's cookie.
                 self.assertEqual(client.post("/api/uploads", json={"filename": "a.mp4", "size": 5}).status_code, 403)
                 self.assertEqual(client.post("/api/uploads", json={"filename": "a.mp4", "size": 5},
@@ -193,7 +194,7 @@ class DesktopAuthTests(unittest.TestCase):
                 home = client.get("/")
                 self.assertIn("default browser", home.text)
                 self.assertIn("Lecture Trimmer", home.text)  # the desktop window waits for this page
-                with patch("lecture_trimmer.auth.pw_desktop_auth.webbrowser.open", return_value=True) as open_browser:
+                with patch("lecture_trimmer.auth.desktop_auth.webbrowser.open", return_value=True) as open_browser:
                     self.assertEqual(client.post("/auth/open-browser").status_code, 403)
                     open_browser.assert_not_called()
                     self.assertEqual(client.post("/auth/open-browser", headers={"Origin": settings().base_url}).status_code, 200)
@@ -203,12 +204,12 @@ class DesktopAuthTests(unittest.TestCase):
                 self.assertIn("HttpOnly", login.headers["set-cookie"])
                 self.assertIn("SameSite=lax", login.headers["set-cookie"])
                 self.claims["callback"] = {"iss": "https://accounts.google.com", "aud": settings().client_id,
-                    "email_verified": True, "sub": "callback", "email": "callback@pw.live",
+                    "email_verified": True, "sub": "callback", "email": "callback@example.org",
                     "nonce": query["nonce"][0], "exp": 5000}
                 with patch.object(self.auth, "exchange_tokens", return_value={"id_token": "callback"}):
                     callback = client.get("/auth/callback", params={"state": query["state"][0], "code": "test-code"}, follow_redirects=False)
                 self.assertEqual((callback.status_code, callback.headers["location"]), (303, "/studio/"))
-                self.assertNotIn("callback@pw.live", callback.headers["set-cookie"])
+                self.assertNotIn("callback@example.org", callback.headers["set-cookie"])
                 self.assertEqual(client.get("/api/me").status_code, 200)
                 old_cookie = client.cookies.get(self.auth.cookie_name)
                 self.assertEqual(client.get("/api/me", headers={"Host": "evil.test"}).status_code, 400)
@@ -220,8 +221,8 @@ class DesktopAuthTests(unittest.TestCase):
                 self.assertEqual(client.get("/auth/callback", params={"state": query["state"][0], "code": "test-code"}).status_code, 401)
 
     def test_remote_bind_rejected_before_startup(self):
-        with patch("sys.argv", ["app.py", "--auth", "pw-desktop", "--host", "0.0.0.0"]), \
-                patch("lecture_trimmer.auth.pw_desktop_auth.make_desktop_server") as build, \
+        with patch("sys.argv", ["app.py", "--auth", "desktop", "--host", "0.0.0.0"]), \
+                patch("lecture_trimmer.auth.desktop_auth.make_desktop_server") as build, \
                 contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             app.main()
         build.assert_not_called()
@@ -230,7 +231,7 @@ class DesktopAuthTests(unittest.TestCase):
 class ProxyTests(unittest.TestCase):
     def setUp(self):
         self.kit = Kit()
-        self.session = PWSession("test-google-token", kit=self.kit, expires_at=9999, clock=Clock())
+        self.session = GatewaySession("test-google-token", kit=self.kit, expires_at=9999, clock=Clock())
         self.job = self.session.job()
         self.job.filename = "test-lecture.mp4"
 

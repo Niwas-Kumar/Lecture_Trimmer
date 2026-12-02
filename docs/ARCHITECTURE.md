@@ -12,7 +12,7 @@ theory, and combined videos from that shared analysis.
 | `lecture_trimmer/analysis/` | Teaching-activity roles, editor prompts, subject packs, validation and selected-frame evidence |
 | `lecture_trimmer/media/` | Audio extraction, measured pauses, Groq speech recognition, precise video rendering and export validation |
 | `lecture_trimmer/auth/` | Google identity, Sheet access checks, private file access and desktop OAuth |
-| `lecture_trimmer/integrations/` | PW proxy requests, provider diagnostics and AI usage accounting |
+| `lecture_trimmer/integrations/` | AI gateway requests, provider diagnostics and AI usage accounting |
 | `lecture_trimmer/server/` | Persistent batch queue, assembly-line scheduler, the `/api` HTTP API and video-link downloads |
 | `lecture_trimmer/web/dist/` | Built studio interface served at `/studio` (source in `frontend/`) |
 | `lecture_trimmer/runtime/` | Private error reports, redaction and support exports |
@@ -24,7 +24,7 @@ theory, and combined videos from that shared analysis.
 | `tests/` | Offline regression tests, including actual FFmpeg media checks |
 | `tools/` | Release packaging and desktop installer tooling |
 | `desktop_runtime/` | Desktop paths, signed updater and frozen dependency anchors |
-| `vendor/` | Externally supplied PW access kit |
+| `vendor/` | Gateway client loaded per login (replaceable) |
 | `docs/` | Authentication, release and contributor guides |
 
 ## Data flow
@@ -73,14 +73,14 @@ The frozen host is deliberately separate from the replaceable application:
 - `tools/desktop_compat/` holds four adapters for older frozen hosts. The release
   builder places them at the payload root, where those EXEs expect them. Adapters
   share canonical application modules rather than duplicating state.
-- `tools/start_groq.py` is the owner's personal launcher and is not included in
-  shared application updates. `LectureTrimmer-Groq.cmd` launches it.
-- `vendor/pw_access.py` is the externally supplied PW kit. Replace it at that
-  location when updating the kit. The integration loads a separate kit
-  instance for each login. Preserve its `Lecture_Trimmer` application name.
+- `tools/start_groq.py` is a personal launcher (Groq speech) and is not included in
+  shared application updates.
+- `vendor/gateway_access.py` is the gateway client. Replace it (or point
+  `TRIMMER_GATEWAY_KIT` at another file) to use a different gateway. The
+  integration loads a separate instance for each login.
 
 The build tool explicitly includes application modules, compatibility adapters,
-the PW kit and assets. It excludes development data and private credentials.
+the gateway client and assets. It excludes development data and private credentials.
 Signed code updates retain runtime version `1`; changing frozen dependencies
 requires a separately built and tested runtime installer.
 

@@ -17,7 +17,7 @@ import lecture_trimmer.config as config
 from lecture_trimmer.models import (ActivityKind, ActivityEdit, ActivityRole, Label, LessonEdits, LessonMap,
                     PassageCut, Retention, TeachingActivity, UnitLabel, VisualReviews)
 from lecture_trimmer.analysis.prompts import LESSON_MAP_PROMPT, PASSAGE_EDIT_PROMPT, VISUAL_REVIEW_PROMPT, VERSION
-from lecture_trimmer.integrations.pw_proxy import IncompleteResponse
+from lecture_trimmer.integrations.gateway import IncompleteResponse
 
 logger = logging.getLogger("trimmer")
 ACADEMIC = {ActivityKind.THEORY, ActivityKind.QUESTIONS, ActivityKind.UNCERTAIN}

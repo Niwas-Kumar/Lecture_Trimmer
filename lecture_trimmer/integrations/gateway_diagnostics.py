@@ -1,4 +1,4 @@
-"""Small user-triggered PW checks; no lecture data, keys, or account details saved."""
+"""Small user-triggered gateway checks; no lecture data, keys, or account details saved."""
 import json
 import logging
 import time
@@ -6,9 +6,9 @@ from datetime import datetime, timezone
 
 import lecture_trimmer.config as config
 from lecture_trimmer.models import LessonMap
-from lecture_trimmer.integrations.pw_proxy import ProxyCallError, parse_gemini_response, response_structure
+from lecture_trimmer.integrations.gateway import ProxyCallError, parse_gemini_response, response_structure
 
-logger = logging.getLogger("trimmer.pw")
+logger = logging.getLogger("trimmer.gateway")
 
 
 def check_connection_events(job):
@@ -16,11 +16,11 @@ def check_connection_events(job):
     report = {"task_id": job.task_id, "model": config.GEMINI_MODEL,
               "checked_at": datetime.now(timezone.utc).isoformat(), "checks": []}
     def save():
-        directory = config.TEMP_DIR / "pw_diagnostics"
+        directory = config.TEMP_DIR / "gateway_diagnostics"
         directory.mkdir(exist_ok=True)
         path = directory / (job.task_id + ".json")
         path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    summary = [f"PW access: **approved**. Gemini model: **{config.GEMINI_MODEL}**."]
+    summary = [f"Gateway access: **approved**. Gemini model: **{config.GEMINI_MODEL}**."]
     for name, body in [
         ("Basic Gemini request", {"contents": [{"role": "user", "parts": [{"text": "Reply with OK."}]}]}),
         ("Lecture classification format", {
@@ -74,9 +74,9 @@ def check_connection_events(job):
                     for item in exc.errors(include_input=False, include_context=False)[:10]]
             report["checks"].append(detail)
             save()
-            yield "\n\n".join([*summary, f"{name}: **failed**. PW returned an unexpected response format.",
+            yield "\n\n".join([*summary, f"{name}: **failed**. The gateway returned an unexpected response format.",
                                 f"Diagnostic reference: `{job.task_id}`."])
             return
         save()
-    logger.info("PW connection checks passed: task_id=%s model=%s", job.task_id, config.GEMINI_MODEL)
+    logger.info("gateway connection checks passed: task_id=%s model=%s", job.task_id, config.GEMINI_MODEL)
     yield "\n\n".join([*summary, "The small connection checks passed. You can retry the lecture with Start fresh left off."])

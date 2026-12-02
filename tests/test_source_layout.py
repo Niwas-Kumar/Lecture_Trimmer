@@ -23,7 +23,7 @@ class SourceLayoutTests(unittest.TestCase):
         expected.update(path.relative_to(root).as_posix()
                         for path in (root / 'lecture_trimmer' / 'web' / 'dist').rglob('*') if path.is_file())
         expected.update({'app.py', 'audio.py', 'access_control.py',
-                         'pw_desktop_auth.py', 'diagnostics.py', 'vendor/pw_access.py',
+                         'desktop_auth.py', 'diagnostics.py', 'vendor/gateway_access.py',
                          'desktop_runtime/__init__.py', 'desktop_runtime/desktop_paths.py',
                          'desktop_runtime/desktop_update.py'})
         self.assertEqual(set(APP_FILES), expected)
@@ -36,7 +36,7 @@ class SourceLayoutTests(unittest.TestCase):
             'app': 'lecture_trimmer.ui.app',
             'audio': 'lecture_trimmer.media.audio',
             'access_control': 'lecture_trimmer.auth.access_control',
-            'pw_desktop_auth': 'lecture_trimmer.auth.pw_desktop_auth',
+            'desktop_auth': 'lecture_trimmer.auth.desktop_auth',
             'diagnostics': 'lecture_trimmer.runtime.diagnostics',
         }
         for legacy, canonical in pairs.items():
@@ -69,10 +69,10 @@ assert desktop_update.guard is update.guard
 
     def test_application_uses_package_imports_instead_of_legacy_adapters(self):
         legacy = {
-            'app', 'audio', 'access_control', 'pw_desktop_auth', 'diagnostics',
+            'app', 'audio', 'access_control', 'desktop_auth', 'diagnostics',
             'config', 'models', 'classifier', 'lesson_classifier', 'prompts',
             'visual_evidence', 'pipeline', 'editor', 'lesson_planner', 'job_control',
-            'cutter', 'transcriber', 'pw_proxy', 'pw_diagnostics', 'ai_usage',
+            'cutter', 'transcriber', 'gateway', 'gateway_diagnostics', 'ai_usage',
             'branding', 'ui_style',
         }
         for path in (APPLICATION_ROOT / 'lecture_trimmer').rglob('*.py'):
@@ -96,11 +96,11 @@ assert desktop_update.guard is update.guard
         self.assertTrue(ICON_PATH.is_file())
         self.assertIn('<svg', logo())
 
-    def test_pw_kit_stays_isolated_per_login_at_its_supported_location(self):
-        from lecture_trimmer.integrations.pw_proxy import load_kit
+    def test_gateway_kit_stays_isolated_per_login_at_its_supported_location(self):
+        from lecture_trimmer.integrations.gateway import load_kit
         first, second = load_kit(), load_kit()
         self.assertIsNot(first, second)
-        self.assertEqual(Path(first.__file__), APPLICATION_ROOT / 'vendor' / 'pw_access.py')
+        self.assertEqual(Path(first.__file__), APPLICATION_ROOT / 'vendor' / 'gateway_access.py')
         self.assertEqual(first.APP_NAME, 'Lecture_Trimmer')
 
 

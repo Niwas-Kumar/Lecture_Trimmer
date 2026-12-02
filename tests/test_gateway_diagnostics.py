@@ -8,8 +8,8 @@ from unittest.mock import Mock, patch
 from lecture_trimmer.runtime.messages import public_message
 import lecture_trimmer.config as config
 from lecture_trimmer.models import LessonMap, TeachingActivity, ActivityKind
-from lecture_trimmer.integrations.pw_diagnostics import check_connection_events
-from lecture_trimmer.integrations.pw_proxy import ProxyCallError, raise_safe_proxy_error, parse_gemini_response, response_structure, PWJob
+from lecture_trimmer.integrations.gateway_diagnostics import check_connection_events
+from lecture_trimmer.integrations.gateway import ProxyCallError, raise_safe_proxy_error, parse_gemini_response, response_structure, GatewayJob
 
 
 class DiagnosticsTests(unittest.TestCase):
@@ -27,10 +27,10 @@ class DiagnosticsTests(unittest.TestCase):
         ok = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "{}"}]}}], "cost_inr": "0.4"}
         session = Mock()
         session.generate.side_effect = [ProxyCallError(category="connection"), ProxyCallError(500), ok]
-        job = PWJob(session, "retry-test")
+        job = GatewayJob(session, "retry-test")
         with patch("lecture_trimmer.processing.job_control.interruptible_wait") as wait:
             self.assertEqual(job.generate(model="m", request={}), ok)
-        self.assertEqual([c.args[0] for c in wait.call_args_list], list(PWJob.RETRY_DELAYS))
+        self.assertEqual([c.args[0] for c in wait.call_args_list], list(GatewayJob.RETRY_DELAYS))
         self.assertEqual(job.usage.snapshot()["failed_requests"], 2)
         session.generate.reset_mock(side_effect=True)
         session.generate.side_effect = ProxyCallError(category="timeout")
@@ -81,7 +81,7 @@ class DiagnosticsTests(unittest.TestCase):
         job.session.generate.side_effect = ProxyCallError(404, category="model_unavailable")
         with tempfile.TemporaryDirectory() as directory, patch.object(config, "TEMP_DIR", Path(directory)):
             events = list(check_connection_events(job))
-            report = json.loads((Path(directory)/"pw_diagnostics"/"lecture-diagnostic-test.json").read_text())
+            report = json.loads((Path(directory)/"gateway_diagnostics"/"lecture-diagnostic-test.json").read_text())
         self.assertIn("HTTP 404", events[-1])
         self.assertEqual(report["checks"][0]["http_status"], 404)
         self.assertEqual(job.session.generate.call_count, 1)
@@ -89,7 +89,7 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(request["contents"][0]["parts"][0]["text"], "Reply with OK.")
 
     def test_both_checks_verify_actual_response_format(self):
-        job = PWJob(Mock(), "lecture-diagnostic-test")
+        job = GatewayJob(Mock(), "lecture-diagnostic-test")
         lesson = LessonMap(activities=[TeachingActivity(first_id=0, last_id=0, kind=ActivityKind.THEORY,
                                                         title="Velocity", summary="Definition")])
         def result(text):
@@ -97,7 +97,7 @@ class DiagnosticsTests(unittest.TestCase):
         job.session.generate.side_effect = [result("OK"), result(lesson.model_dump_json())]
         with tempfile.TemporaryDirectory() as directory, patch.object(config, "TEMP_DIR", Path(directory)):
             events = list(check_connection_events(job))
-            report = json.loads((Path(directory)/"pw_diagnostics"/"lecture-diagnostic-test.json").read_text())
+            report = json.loads((Path(directory)/"gateway_diagnostics"/"lecture-diagnostic-test.json").read_text())
         self.assertIn("checks passed", events[-1])
         self.assertEqual([item["status"] for item in report["checks"]], ["passed", "passed"])
         self.assertEqual(job.session.generate.call_count, 2)

@@ -5,9 +5,9 @@ from pathlib import Path
 from lecture_trimmer.server import sheet_import
 
 PASTED = ("faculty_name\tchapter\tlecturetype\tlecture_starttime\tvideo_duration\tdownloadable_url\n"
-          "Manish Raj Sir\tRay Optics\tLIVE\t31 Jan, 2026, 8:00 AM\t5,905\thttps://d.cloudfront.net/a/a_720p.mp4\n"
+          "Teacher A\tRay Optics\tLIVE\t31 Jan, 2026, 8:00 AM\t5,905\thttps://d.cloudfront.net/a/a_720p.mp4\n"
           "\n"
-          "Manish Raj Sir\tWave Optics\tLIVE\t17 Feb, 2026, 8:30 AM\t8,690\thttps://d.cloudfront.net/b/b_720p.mp4\n")
+          "Teacher A\tWave Optics\tLIVE\t17 Feb, 2026, 8:30 AM\t8,690\thttps://d.cloudfront.net/b/b_720p.mp4\n")
 
 
 class SheetImportTests(unittest.TestCase):
@@ -15,7 +15,7 @@ class SheetImportTests(unittest.TestCase):
         rows = sheet_import.parse_rows(PASTED)
         self.assertEqual([r["url"].split("/")[-1] for r in rows], ["a_720p.mp4", "b_720p.mp4"])
         self.assertEqual([r["chapter"] for r in rows], ["Ray Optics", "Wave Optics"])
-        self.assertEqual(rows[0]["faculty"], "Manish Raj Sir")
+        self.assertEqual(rows[0]["faculty"], "Teacher A")
         self.assertEqual(rows[1]["date"], "17 Feb, 2026, 8:30 AM")
 
     def test_csv_and_bare_link_lists(self):

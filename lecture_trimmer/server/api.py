@@ -442,8 +442,8 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
             except ValueError:
                 continue
         rate = statistics.median(rates) if rates else 25.0
-        if config.SPEECH_ENGINE == "pw-transcribe":
-            # Measured on PW: about ₹31 per audio hour, ~10% of it silence that is not sent.
+        if config.SPEECH_ENGINE == "gateway-transcribe":
+            # Measured on the gateway: about ₹31 per audio hour, ~10% of it silence that is not sent.
             rate += statistics.median(speech_rates) if speech_rates else 28.0
         return {"inr": round(rate * max(seconds, 0) / 3600, 1), "inr_per_hour": round(rate, 1),
                 "basis": f"your last {len(rates)} lecture(s)" if rates else "a typical lecture"}

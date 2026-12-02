@@ -458,7 +458,7 @@ class Scheduler:
         usage = report.get("ai_usage") or {}
         if usage.get("reported_cost_inr") is not None:
             job.cost_inr = usage["reported_cost_inr"]
-            job.speech_cost_inr = (usage.get("cost_by_model_inr") or {}).get(config.PW_ASR_MODEL)
+            job.speech_cost_inr = (usage.get("cost_by_model_inr") or {}).get(config.GATEWAY_ASR_MODEL)
         source = report.get("source")
         # After the immutable snapshot exists, retries use it and the upload copy is freed.
         if source and Path(source).is_file() and job.input_path != source:

@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import requests
 from lecture_trimmer.runtime.messages import public_message
 from lecture_trimmer.auth.access_control import AccessUnavailable
-from lecture_trimmer.integrations.pw_proxy import PWSession, load_kit
+from lecture_trimmer.integrations.gateway import GatewaySession, load_kit
 
 
 class AccessRecoveryTests(unittest.TestCase):
@@ -19,7 +19,7 @@ class AccessRecoveryTests(unittest.TestCase):
 
     def test_job_preflight_reuses_just_completed_authorization(self):
         kit=self.kit(['allowed'])
-        session=PWSession('private-token',expires_at=500,clock=lambda:100,kit=kit)
+        session=GatewaySession('private-token',expires_at=500,clock=lambda:100,kit=kit)
         job=session.job()
         job.ensure_allowed()
         kit.check_allowed_status.assert_called_once()
@@ -29,8 +29,8 @@ class AccessRecoveryTests(unittest.TestCase):
     def test_transient_failure_recovers_but_persistent_outage_fails_closed(self):
         for statuses, allowed in [(['error','allowed'],True), (['error']*3,False)]:
             kit=self.kit(statuses)
-            session=PWSession('private-token',expires_at=500,clock=lambda:100,kit=kit)
-            with patch('lecture_trimmer.integrations.pw_proxy.interruptible_wait') as wait:
+            session=GatewaySession('private-token',expires_at=500,clock=lambda:100,kit=kit)
+            with patch('lecture_trimmer.integrations.gateway.interruptible_wait') as wait:
                 if allowed: session.ensure_allowed()
                 else:
                     with self.assertRaises(AccessUnavailable): session.ensure_allowed()
@@ -40,8 +40,8 @@ class AccessRecoveryTests(unittest.TestCase):
 
     def test_denied_account_is_never_retried_or_accepted(self):
         kit=self.kit(['denied'])
-        session=PWSession('private-token',expires_at=500,clock=lambda:100,kit=kit)
-        with patch('lecture_trimmer.integrations.pw_proxy.interruptible_wait') as wait:
+        session=GatewaySession('private-token',expires_at=500,clock=lambda:100,kit=kit)
+        with patch('lecture_trimmer.integrations.gateway.interruptible_wait') as wait:
             with self.assertRaises(PermissionError): session.ensure_allowed()
         wait.assert_not_called()
         self.assertFalse(session._active)
@@ -49,14 +49,14 @@ class AccessRecoveryTests(unittest.TestCase):
     def test_expired_remote_session_requires_login(self):
         kit=self.kit(['error'])
         kit._access_diagnostic={'http_status':401,'category':'access_expired'}
-        session=PWSession('private-token',expires_at=500,clock=lambda:100,kit=kit)
+        session=GatewaySession('private-token',expires_at=500,clock=lambda:100,kit=kit)
         with self.assertRaises(PermissionError): session.ensure_allowed()
         self.assertFalse(session._active)
 
     def test_revocation_is_checked_after_cache_expires(self):
         now=[100]
         kit=self.kit(['allowed','denied'])
-        session=PWSession('private-token',expires_at=500,clock=lambda:now[0],kit=kit)
+        session=GatewaySession('private-token',expires_at=500,clock=lambda:now[0],kit=kit)
         job=session.job()
         now[0]=161
         with self.assertRaises(PermissionError): job.ensure_allowed()
@@ -71,7 +71,7 @@ class AccessRecoveryTests(unittest.TestCase):
 
     def test_outage_message_is_actionable_without_private_details(self):
         message=public_message(AccessUnavailable('SECRET'))
-        self.assertIn('PW access service',message)
+        self.assertIn('gateway access service',message)
         self.assertNotIn('SECRET',message)
 
 

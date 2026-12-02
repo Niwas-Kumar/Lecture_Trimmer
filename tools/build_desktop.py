@@ -118,7 +118,7 @@ def main():
         shutil.copy2(ROOT / source_for(name), application / name)
     (staging / 'release-config.json').write_text(json.dumps({'version':args.version,'runtime':'1',
          'public_key':public, 'manifest_url':args.manifest_url,
-         'drive_folder':'https://drive.google.com/drive/folders/1d7fGM93tAx2YuUCjU5-RmxbyLxtr_zBT'}, indent=2))
+         'drive_folder':os.getenv('TRIMMER_UPDATE_FOLDER_URL', '')}, indent=2))
     oauth = list(ROOT.glob('client_secret*.json'))
     if len(oauth) != 1:
         raise RuntimeError('Exactly one Desktop OAuth client file is required.')

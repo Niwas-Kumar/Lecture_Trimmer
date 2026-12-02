@@ -41,32 +41,32 @@ AUDIO_SAMPLE_RATE = 16000
 ASR_CHUNK_SECONDS = 120  # bounded uploads; completed cloud chunks survive retries
 
 # === Speech recognition ===
-# "pw-transcribe": Gemini Transcribe through the PW proxy (needs PW sign-in; paid per audio second).
-# "groq": Groq Whisper with the owner's key (free allowance). Without a PW session Groq is used.
-SPEECH_ENGINE = os.getenv("TRIMMER_SPEECH_ENGINE", "pw-transcribe").strip().lower()
-# PW's native endpoint accepts only the vertex_ai/ name (the plain name gets HTTP 403).
-PW_ASR_MODEL = os.getenv("PW_ASR_MODEL", "vertex_ai/gemini-3.5-transcribe-preview")
-# Each upload is one stretch of speech between measured pauses. PW's native endpoint
+# "gateway-transcribe": Gemini Transcribe through the gateway (needs a gateway sign-in; paid per audio second).
+# "groq": Groq Whisper with the owner's key (free allowance). Without a gateway session Groq is used.
+SPEECH_ENGINE = os.getenv("TRIMMER_SPEECH_ENGINE", "gateway-transcribe").strip().lower()
+# The gateway's native endpoint accepts only the vertex_ai/ name (the plain name gets HTTP 403).
+GATEWAY_ASR_MODEL = os.getenv("GATEWAY_ASR_MODEL", "vertex_ai/gemini-3.5-transcribe-preview")
+# Each upload is one stretch of speech between measured pauses. The gateway's native endpoint
 # returns Google's word timings (2026-10-19: median 0.07 s from Groq's at every piece
 # size), so pieces are sized for the fewest requests that transcribe reliably. On a
 # 15-min sample, 60 s pieces plus the sparse-reply retry below missed 4.4% of Groq's
 # words with 30 requests (12 s pieces: 6.4%, 70 requests) at the same cost. A reply
 # without timings falls back to timing words from the pauses, which suits short pieces.
-PW_ASR_PIECE_SECONDS = float(os.getenv("PW_ASR_PIECE_SECONDS", "60"))
-PW_ASR_PIECE_MAX_SECONDS = float(os.getenv("PW_ASR_PIECE_MAX_SECONDS", "90"))
-PW_ASR_PARALLEL_REQUESTS = max(1, int(os.getenv("PW_ASR_PARALLEL_REQUESTS", "8")))
+GATEWAY_ASR_PIECE_SECONDS = float(os.getenv("GATEWAY_ASR_PIECE_SECONDS", "60"))
+GATEWAY_ASR_PIECE_MAX_SECONDS = float(os.getenv("GATEWAY_ASR_PIECE_MAX_SECONDS", "90"))
+GATEWAY_ASR_PARALLEL_REQUESTS = max(1, int(os.getenv("GATEWAY_ASR_PARALLEL_REQUESTS", "8")))
 # Silence inside a piece longer than this is shortened before upload (billing is per second sent).
-PW_ASR_SQUEEZE_SECONDS = 1.0
+GATEWAY_ASR_SQUEEZE_SECONDS = 1.0
 # Transcribe sometimes locks onto the language of a piece's opening words and leaves
 # the rest out (2026-10-19: such replies had under 1 word per second, normal ones about
 # 3; the same audio always gets the same reply, but its speech cut at the pauses comes
 # back complete). A sparse piece is re-sent as shorter pieces: ~12 s first when it is
 # long, then one piece per speech stretch. Pieces under 6 s are not checked.
-PW_ASR_MIN_WORDS_PER_SECOND = 1.0
-PW_ASR_SPARSE_MIN_SECONDS = 6.0
-PW_ASR_RETRY_SECONDS = 12.0
-PW_ASR_RETRY_MAX_SECONDS = 20.0
-PW_ASR_STRETCH_MAX_SECONDS = 8.0
+GATEWAY_ASR_MIN_WORDS_PER_SECOND = 1.0
+GATEWAY_ASR_SPARSE_MIN_SECONDS = 6.0
+GATEWAY_ASR_RETRY_SECONDS = 12.0
+GATEWAY_ASR_RETRY_MAX_SECONDS = 20.0
+GATEWAY_ASR_STRETCH_MAX_SECONDS = 8.0
 
 # === Groq Whisper ===
 GROQ_ASR_MODEL = "whisper-large-v3-turbo"
@@ -87,7 +87,7 @@ GEMINI_FALLBACK_MODELS = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS",
 GEMINI_THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower()
 # Edit passes judge what is chatter inside teaching, so they think more than the map. Unbounded
 # thinking there was ~60k of a lecture's ~72k billed output tokens (₹51 of ₹76) for ~1k-token
-# answers. Output costs ~6x input on PW (≈₹855 vs ₹142 per million tokens). Empty = model default.
+# answers. Output costs ~6x input on the gateway (≈₹855 vs ₹142 per million tokens). Empty = model default.
 GEMINI_EDIT_THINKING_LEVEL = os.getenv("GEMINI_EDIT_THINKING_LEVEL", "medium").strip().lower()
 GEMINI_PARALLEL_REQUESTS = 3        # free tier is ~10-15 requests/min; backoff handles 429
 GEMINI_MAX_RETRIES = 5
@@ -144,7 +144,7 @@ ILLUSTRATIONS_IN_QUESTIONS = os.getenv("TRIMMER_ILLUSTRATIONS_IN_QUESTIONS", "")
 # background stays in its own video and the review panel says where to find it.
 MAX_CONTEXT_SECONDS = float(os.getenv("TRIMMER_MAX_CONTEXT_SECONDS", "180"))
 # Batch processing: lectures analysed by the AI at the same time, and the total
-# number of AI requests in flight across all of them (keeps PW within its limits).
+# number of AI requests in flight across all of them (keeps the gateway within its limits).
 # Revision video: check silent pauses for board writing before shortening them.
 # Revision video: cross-dissolve at each cut (seconds) to hide jump cuts; 0 = hard cuts.
 REVISION_DISSOLVE_SECONDS = float(os.getenv("TRIMMER_REVISION_DISSOLVE", "0.3"))

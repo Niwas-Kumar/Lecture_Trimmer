@@ -2,8 +2,8 @@
 
 Run the commands in this guide from the repository root.
 
-For the supplied PW kit, the `Whitelisted` tab's `Lecture_Trimmer` email column,
-and Desktop OAuth JSON, use [PW_DESKTOP_SETUP.md](PW_DESKTOP_SETUP.md) instead.
+For the desktop app (Desktop OAuth JSON and an AI gateway), use
+[DESKTOP_SETUP.md](DESKTOP_SETUP.md) instead.
 The instructions below are for a separate Sheet and a hosted HTTPS Web OAuth client.
 
 The local app still starts with `python app.py --port 7861`. To share it with other people, host **one server** behind HTTPS and use the private access mode below. People open a browser link and sign in with their own Google account. Their email must be enabled in your private Google Sheet.

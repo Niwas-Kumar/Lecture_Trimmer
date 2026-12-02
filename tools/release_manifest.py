@@ -10,10 +10,10 @@ APP_FILES = [
     "app.py",
     "audio.py",
     "access_control.py",
-    "pw_desktop_auth.py",
+    "desktop_auth.py",
     "diagnostics.py",
     # Supplied access kit stays replaceable independently of our integration.
-    "vendor/pw_access.py",
+    "vendor/gateway_access.py",
     "desktop_runtime/__init__.py",
     "desktop_runtime/desktop_paths.py",
     "desktop_runtime/desktop_update.py",
@@ -31,11 +31,11 @@ APP_FILES = [
     "lecture_trimmer/analysis/visual_evidence.py",
     "lecture_trimmer/auth/__init__.py",
     "lecture_trimmer/auth/access_control.py",
-    "lecture_trimmer/auth/pw_desktop_auth.py",
+    "lecture_trimmer/auth/desktop_auth.py",
     "lecture_trimmer/integrations/__init__.py",
     "lecture_trimmer/integrations/ai_usage.py",
-    "lecture_trimmer/integrations/pw_diagnostics.py",
-    "lecture_trimmer/integrations/pw_proxy.py",
+    "lecture_trimmer/integrations/gateway_diagnostics.py",
+    "lecture_trimmer/integrations/gateway.py",
     "lecture_trimmer/media/__init__.py",
     "lecture_trimmer/media/audio.py",
     "lecture_trimmer/media/cutter.py",
@@ -80,7 +80,7 @@ APP_FILES += sorted(path.relative_to(_WEB_ROOT).as_posix()
 # payload root. Archive paths and source locations are intentionally distinct.
 PAYLOAD_SOURCES = {
     name: f"tools/desktop_compat/{name}"
-    for name in ("audio.py", "access_control.py", "pw_desktop_auth.py", "diagnostics.py")
+    for name in ("audio.py", "access_control.py", "desktop_auth.py", "diagnostics.py")
 }
 
 

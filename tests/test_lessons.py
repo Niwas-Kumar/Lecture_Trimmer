@@ -813,7 +813,7 @@ class EditorRuleTests(unittest.TestCase):
         self.assertEqual(config.pause_settings("aggressive", None), {"pause_min": 2.0, "pause_keep": 0.8})
 
     def test_map_reply_cut_off_at_the_output_limit_shrinks_the_window_instead_of_failing(self):
-        from lecture_trimmer.integrations.pw_proxy import IncompleteResponse
+        from lecture_trimmer.integrations.gateway import IncompleteResponse
         source = units(1200, seconds=1)
         windows = []
         def respond(client, backend, prompt, system, schema):
@@ -838,7 +838,7 @@ class EditorRuleTests(unittest.TestCase):
         self.assertIn("cut off", IncompleteResponse("MAX_TOKENS").public_message)
 
     def test_fragmented_map_is_sent_back_and_cut_off_text_is_kept_for_diagnosis(self):
-        from lecture_trimmer.integrations.pw_proxy import keep_incomplete_reply, token_counts
+        from lecture_trimmer.integrations.gateway import keep_incomplete_reply, token_counts
         source = units(120)
         fragmented = LessonMap(activities=[activity(i, i) for i in range(120)])
         with self.assertRaisesRegex(ValueError, "too fragmented"):
@@ -854,7 +854,7 @@ class EditorRuleTests(unittest.TestCase):
             self.assertEqual(path.read_text(encoding="utf-8"), '{"activities": [{"first_id": 0')
 
     def test_incomplete_proxy_reply_names_its_finish_reason(self):
-        from lecture_trimmer.integrations.pw_proxy import IncompleteGeminiReply, parse_gemini_response
+        from lecture_trimmer.integrations.gateway import IncompleteGeminiReply, parse_gemini_response
         candidate = {"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "{\"activ"}]}}
         with self.assertRaises(IncompleteGeminiReply) as caught:
             parse_gemini_response({"candidates": [candidate]})

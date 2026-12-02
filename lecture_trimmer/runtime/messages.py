@@ -4,7 +4,7 @@
 def public_message(exc) -> str:
     from lecture_trimmer.auth.access_control import AccessUnavailable
     if isinstance(exc, AccessUnavailable):
-        return 'The PW access service could not be reached. Wait a moment and retry. Your saved work is safe.'
+        return 'The gateway access service could not be reached. Wait a moment and retry. Your saved work is safe.'
     if isinstance(exc, PermissionError):
         return 'Your access could not be verified. Sign in again with your approved account and retry.'
     from lecture_trimmer.media.transcriber import TranscriptionServiceError
@@ -14,7 +14,7 @@ def public_message(exc) -> str:
     quota_error = getattr(classifier, "ProviderQuotaError", ())
     if isinstance(exc, quota_error):
         return exc.public_message
-    from lecture_trimmer.integrations.pw_proxy import IncompleteResponse, ProxyCallError
+    from lecture_trimmer.integrations.gateway import IncompleteResponse, ProxyCallError
     if isinstance(exc, IncompleteResponse):
         return exc.public_message
     if isinstance(exc, ProxyCallError):

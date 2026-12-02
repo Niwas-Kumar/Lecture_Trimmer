@@ -181,7 +181,7 @@ def _window_prompt(window, context, notes="", pauses=None):
 def resolve_backend(backend, provider_session=None):
     if provider_session is not None:
         if backend not in {None, "auto", "gemini"}:
-            raise ValueError("PW desktop mode currently uses Gemini. Set CLASSIFIER_BACKEND=gemini or auto.")
+            raise ValueError("Desktop mode currently uses Gemini. Set CLASSIFIER_BACKEND=gemini or auto.")
         return "gemini"
     if backend and backend != "auto":
         return backend

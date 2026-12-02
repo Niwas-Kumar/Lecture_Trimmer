@@ -1,6 +1,6 @@
 """Stage 2: speech-to-text with timestamps.
 
-Gemini Transcribe through PW (default with a PW sign-in) or Groq's hosted Whisper.
+Gemini Transcribe through the gateway (default with a gateway sign-in) or Groq's hosted Whisper.
 Audio is uploaded in sections with bounded parallelism; completed sections are
 saved so a retry never repeats them. Word timestamps help place clean edit
 boundaries.
@@ -214,8 +214,8 @@ def transcribe_groq(wav: Path, language: str | None = None, *, cache_dir=None, u
     return Transcript(language=lang, duration=duration, segments=segments, words=words)
 
 
-# ------------------------------------------------------------------- pw transcribe
-PW_PIECES_VERSION = "pw-pieces-v2-native"
+# ----------------------------------------------------------------- gateway transcribe
+GATEWAY_PIECES_VERSION = "gateway-pieces-v2-native"
 _BCP47 = {"hi": ["hi-IN", "en-IN"], "en": ["en-IN"]}
 
 
@@ -244,11 +244,11 @@ def _opus(pcm: bytes, rate: int) -> bytes:
 
 
 def _transcribe_reply(payload):
-    """(text, words-or-None) from a Transcribe reply. Words appear only if PW passes them through."""
-    from lecture_trimmer.integrations.pw_proxy import IncompleteGeminiReply, _gemini_data
+    """(text, words-or-None) from a Transcribe reply. Words appear only if the gateway passes them through."""
+    from lecture_trimmer.integrations.gateway import IncompleteGeminiReply, _gemini_data
     data = _gemini_data(payload)
     if not isinstance(payload, dict) or payload.get("ok") is False or not data.get("candidates"):
-        raise ValueError("PW did not return a transcription")
+        raise ValueError("The gateway did not return a transcription")
     candidate = data["candidates"][0] or {}
     finish = candidate.get("finishReason", candidate.get("finish_reason"))
     if finish not in {"STOP", None}:
@@ -282,10 +282,10 @@ def _piece_words(text, native, piece):
     return place_words(text, piece)
 
 
-def transcribe_pw(wav: Path, language: str | None = None, *, provider_session, cache_dir=None,
+def transcribe_gateway(wav: Path, language: str | None = None, *, provider_session, cache_dir=None,
                   use_cache=True, progress=None) -> Transcript:
-    """Gemini Transcribe through PW, one request per stretch of speech between pauses."""
-    from lecture_trimmer.integrations.pw_proxy import ProxyCallError
+    """Gemini Transcribe through the gateway, one request per stretch of speech between pauses."""
+    from lecture_trimmer.integrations.gateway import ProxyCallError
     from lecture_trimmer.media.pauses import measure_silences, silence_threshold
     from lecture_trimmer.media.speech_pieces import plan_pieces, split_piece, stretch_pieces, words_to_segments
     notify = progress or (lambda fraction, message: logger.info(message))
@@ -293,10 +293,10 @@ def transcribe_pw(wav: Path, language: str | None = None, *, provider_session, c
     notify(0.0, "Finding the speech in the lecture audio…")
     silences = measure_silences(wav, duration, silence_threshold(wav, duration), 0.25)
     pieces = plan_pieces([(p.start, p.end) for p in silences], duration,
-                         target=config.PW_ASR_PIECE_SECONDS, longest=config.PW_ASR_PIECE_MAX_SECONDS,
-                         squeeze=config.PW_ASR_SQUEEZE_SECONDS)
+                         target=config.GATEWAY_ASR_PIECE_SECONDS, longest=config.GATEWAY_ASR_PIECE_MAX_SECONDS,
+                         squeeze=config.GATEWAY_ASR_SQUEEZE_SECONDS)
     sent = sum(p.sent_seconds for p in pieces)
-    logger.info("PW speech: %d pieces, %.0fs of %.0fs audio sent", len(pieces), sent, duration)
+    logger.info("Gateway speech: %d pieces, %.0fs of %.0fs audio sent", len(pieces), sent, duration)
     if cache_dir:
         cache_dir = Path(cache_dir)
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -308,7 +308,7 @@ def transcribe_pw(wav: Path, language: str | None = None, *, provider_session, c
         pcm, rate = _piece_pcm(wav, piece)
         saved = None
         if cache_dir:
-            key = hashlib.sha256(pcm + json.dumps([PW_PIECES_VERSION, config.PW_ASR_MODEL, language]).encode()).hexdigest()
+            key = hashlib.sha256(pcm + json.dumps([GATEWAY_PIECES_VERSION, config.GATEWAY_ASR_MODEL, language]).encode()).hexdigest()
             saved = cache_dir / f"{key}.json"
             if use_cache and saved.exists():
                 try:
@@ -323,7 +323,7 @@ def transcribe_pw(wav: Path, language: str | None = None, *, provider_session, c
         for attempt in range(3):
             check_cancelled()
             try:
-                text, words = _transcribe_reply(provider_session.generate(model=config.PW_ASR_MODEL, request=request,
+                text, words = _transcribe_reply(provider_session.generate(model=config.GATEWAY_ASR_MODEL, request=request,
                                                                           native=True))
                 break
             except ValueError as exc:
@@ -347,22 +347,22 @@ def transcribe_pw(wav: Path, language: str | None = None, *, provider_session, c
         return text, words, False
 
     def sparse(piece, text):
-        return (piece.sent_seconds >= config.PW_ASR_SPARSE_MIN_SECONDS
-                and len(text.split()) < config.PW_ASR_MIN_WORDS_PER_SECOND * piece.sent_seconds)
+        return (piece.sent_seconds >= config.GATEWAY_ASR_SPARSE_MIN_SECONDS
+                and len(text.split()) < config.GATEWAY_ASR_MIN_WORDS_PER_SECOND * piece.sent_seconds)
 
     def shorter(piece):
         """A sparse piece's speech as shorter pieces, or [] when it cannot be cut further."""
-        if piece.sent_seconds > config.PW_ASR_RETRY_MAX_SECONDS:
-            parts = split_piece(piece, duration, target=config.PW_ASR_RETRY_SECONDS,
-                                longest=config.PW_ASR_RETRY_MAX_SECONDS, squeeze=config.PW_ASR_SQUEEZE_SECONDS)
+        if piece.sent_seconds > config.GATEWAY_ASR_RETRY_MAX_SECONDS:
+            parts = split_piece(piece, duration, target=config.GATEWAY_ASR_RETRY_SECONDS,
+                                longest=config.GATEWAY_ASR_RETRY_MAX_SECONDS, squeeze=config.GATEWAY_ASR_SQUEEZE_SECONDS)
         else:
-            parts = stretch_pieces(piece, duration, longest=config.PW_ASR_STRETCH_MAX_SECONDS)
+            parts = stretch_pieces(piece, duration, longest=config.GATEWAY_ASR_STRETCH_MAX_SECONDS)
         return parts if len(parts) > 1 else []
 
     def run(batch, label):
         """(text, words) for every piece of the batch, in order; requests go out in parallel."""
         results, completed, reused, futures = {}, 0, 0, {}
-        pool = ThreadPoolExecutor(max_workers=config.PW_ASR_PARALLEL_REQUESTS)
+        pool = ThreadPoolExecutor(max_workers=config.GATEWAY_ASR_PARALLEL_REQUESTS)
         try:
             futures = {submit_with_context(pool, send, piece): index for index, piece in enumerate(batch)}
             for future in as_completed(futures):
@@ -408,7 +408,7 @@ def transcribe_pw(wav: Path, language: str | None = None, *, provider_session, c
         if len(skipped) > max(3, len(pieces) // 5):
             raise TranscriptionServiceError("Speech recognition returned unusable answers for much of this lecture. "
                                             "Retry later; finished audio pieces are saved.")
-    logger.info("PW ASR: %d segments, %d words", len(segments), len(words))
+    logger.info("Gateway ASR: %d segments, %d words", len(segments), len(words))
     return Transcript(language=language or "auto", duration=duration, segments=segments, words=words)
 
 
@@ -417,14 +417,14 @@ BACKEND = "groq"
 
 
 def speech_engine(provider_session=None) -> str:
-    """The engine this run uses: PW Transcribe needs a PW session, otherwise Groq."""
-    if config.SPEECH_ENGINE == "pw-transcribe" and provider_session is not None:
-        return "pw-transcribe"
+    """The engine this run uses: Gateway Transcribe needs a gateway session, otherwise Groq."""
+    if config.SPEECH_ENGINE == "gateway-transcribe" and provider_session is not None:
+        return "gateway-transcribe"
     return "groq"
 
 
 def engine_model(engine: str) -> str:
-    return config.PW_ASR_MODEL if engine == "pw-transcribe" else config.GROQ_ASR_MODEL
+    return config.GATEWAY_ASR_MODEL if engine == "gateway-transcribe" else config.GROQ_ASR_MODEL
 
 _LANGUAGE_CODES = {
     "hindi": "hi", "english": "en", "bengali": "bn", "bangla": "bn", "tamil": "ta", "telugu": "te",
@@ -444,7 +444,7 @@ def normalise_language(language: str | None) -> str | None:
 def transcribe(wav: Path, language: str | None = None, *, cache_dir=None, use_cache=True, progress=None,
                provider_session=None) -> Transcript:
     check_cancelled()
-    if speech_engine(provider_session) == "pw-transcribe":
-        return transcribe_pw(wav, normalise_language(language), provider_session=provider_session,
+    if speech_engine(provider_session) == "gateway-transcribe":
+        return transcribe_gateway(wav, normalise_language(language), provider_session=provider_session,
                              cache_dir=cache_dir, use_cache=use_cache, progress=progress)
     return transcribe_groq(wav, normalise_language(language), cache_dir=cache_dir, use_cache=use_cache, progress=progress)

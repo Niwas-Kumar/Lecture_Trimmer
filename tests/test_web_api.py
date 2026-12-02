@@ -265,7 +265,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertTrue(scheduler.remake("me", job.id, {"sections": {"5": "remove"}}))
         self.assertTrue(wait_until(lambda: job.status == "complete" and calls))
         self.assertEqual(calls, [(job.report_path, {"sections": {"5": "remove"}})])
-        self.assertEqual((fake.calls, len(sessions)), (1, opened))  # no new analysis, no PW session
+        self.assertEqual((fake.calls, len(sessions)), (1, opened))  # no new analysis, no gateway session
         self.assertEqual(job.outputs["theory"]["duration"], 50)
         # Stopping new videos keeps the lecture finished with its earlier videos.
         def slow_editor(report_path, choices, *, progress, on_result, owner_id, stage_gate):
@@ -369,9 +369,9 @@ class ApiTests(unittest.TestCase):
         with patch.object(config, "SPEECH_ENGINE", "groq"):
             estimate = self.client.get("/api/estimate?seconds=7200").json()
         self.assertEqual(estimate["inr"], 40.0)  # Learned from the two finished lectures (₹20/hour).
-        with patch.object(config, "SPEECH_ENGINE", "pw-transcribe"):
+        with patch.object(config, "SPEECH_ENGINE", "gateway-transcribe"):
             estimate = self.client.get("/api/estimate?seconds=7200").json()
-        self.assertEqual(estimate["inr"], 96.0)  # Plus PW speech at the measured ₹28/hour.
+        self.assertEqual(estimate["inr"], 96.0)  # Plus gateway speech at the measured ₹28/hour.
 
     def test_the_same_video_added_again_keeps_one_entry(self):
         data = self.video.read_bytes()

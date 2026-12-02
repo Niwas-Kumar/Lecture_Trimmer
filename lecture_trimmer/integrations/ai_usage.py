@@ -1,4 +1,4 @@
-"""Job-scoped accounting from PW responses, without storing prompts or credentials."""
+"""Job-scoped accounting from Gateway responses, without storing prompts or credentials."""
 import threading
 from decimal import Decimal, InvalidOperation
 
@@ -27,7 +27,7 @@ class AIUsage:
         data = response if isinstance(response, dict) else {}
         usage = data.get("usage")
         usage = usage if isinstance(usage, dict) else {}
-        # PW owns billing. Never infer a price from token counts or missing data.
+        # The gateway owns billing. Never infer a price from token counts or missing data.
         cost = _amount(data.get("cost_inr"))
         entry = {"model": str(model), "failed": bool(failed), "cost": cost,
                  "input": _tokens(usage.get("tokens_in")),
@@ -39,7 +39,7 @@ class AIUsage:
         with self._lock:
             calls = list(self._calls)
         priced = [c["cost"] for c in calls if c["cost"] is not None]
-        result = {"source": "pw_proxy", "currency": "INR", "requests": len(calls),
+        result = {"source": "gateway", "currency": "INR", "requests": len(calls),
                   "failed_requests": sum(c["failed"] for c in calls),
                   "priced_requests": len(priced),
                   "reported_cost_inr": str(sum(priced, Decimal(0))) if priced or not calls else None,

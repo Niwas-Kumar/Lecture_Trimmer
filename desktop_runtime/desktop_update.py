@@ -139,7 +139,7 @@ def fetch(url, target, max_bytes, token=''):
                 raise UpdateError('Your Google sign-in has expired. Sign out, sign in again, then check for updates.')
             if signed_in and response.status_code in (403, 404):
                 raise UpdateError('Your account does not have access to the update files. '
-                                  'Ask the tool owner to share the update folder with your PW account.')
+                                  'Ask the tool owner to share the update folder with your Google account.')
             response.raise_for_status()
             size = 0
             with target.open('wb') as dst:
@@ -223,7 +223,7 @@ def check_and_stage(token=''):
             envelope = json.loads(manifest.read_text(encoding='utf-8-sig'))
         except (ValueError, UnicodeError):
             raise UpdateError('The update file is not readable. Sign in again, or ask the owner to share '
-                              'the update folder with your PW account.') from None
+                              'the update folder with your Google account.') from None
         release = verify_manifest(envelope, cfg['public_key'])
         if version_tuple(release['version']) <= version_tuple(VERSION):
             return f'You are up to date (v{VERSION}).'

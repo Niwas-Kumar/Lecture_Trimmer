@@ -33,7 +33,7 @@ implementation details.
 
 ## Releases
 
-Read [the desktop release guide](DESKTOP_RELEASE_GUIDE.txt). Add new application
+Read [the desktop setup guide](DESKTOP_SETUP.md). Add new application
 files to the explicit allowlist in `tools/release_manifest.py`; `source_for()` maps
 compatibility adapter locations to their legacy archive paths. The layout test
 checks that source modules and assets are not accidentally omitted. Build a new

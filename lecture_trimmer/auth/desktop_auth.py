@@ -1,4 +1,4 @@
-"""Google desktop OAuth on loopback, with private PW Sheet authorization."""
+"""Google desktop OAuth on loopback, with gateway allowlist authorization."""
 from __future__ import annotations
 
 import json
@@ -15,7 +15,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse
 
 from lecture_trimmer.auth.access_control import AuthService, make_private_server
-from lecture_trimmer.integrations.pw_proxy import PWSession
+from lecture_trimmer.integrations.gateway import GatewaySession
 
 
 @dataclass(frozen=True)
@@ -31,7 +31,7 @@ class DesktopSettings:
         explicit = os.getenv("TRIMMER_DESKTOP_OAUTH_FILE", "")
         files = [Path(explicit)] if explicit else list(Path(root).glob("client_secret*.json"))
         if len(files) != 1:
-            raise ValueError("Set TRIMMER_DESKTOP_OAUTH_FILE to the Desktop OAuth JSON file; see docs/PW_DESKTOP_SETUP.md.")
+            raise ValueError("Set TRIMMER_DESKTOP_OAUTH_FILE to the Desktop OAuth JSON file; see docs/DESKTOP_SETUP.md.")
         path = files[0] if files[0].is_absolute() else Path(root) / files[0]
         try:
             data = json.loads(path.read_text(encoding="utf-8-sig"))["installed"]
@@ -45,16 +45,21 @@ class DesktopSettings:
         parsed = urlsplit(self.base_url)
         if (parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or not parsed.port or
                 parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment):
-            raise ValueError("PW desktop authentication must bind to http://127.0.0.1:<port>")
+            raise ValueError("Desktop authentication must bind to http://127.0.0.1:<port>")
         if not self.client_id.endswith(".apps.googleusercontent.com") or not self.client_secret:
             raise ValueError("Desktop OAuth client ID and secret are missing")
         if not 300 <= self.session_seconds <= 86400:
             raise ValueError("Session lifetime must be 300–86400 seconds")
 
 
-class PWDomain:
+class EmailDomain:
+    """Optional first filter before the gateway allowlist: one email domain, or any if empty."""
+    def __init__(self, domain=None):
+        value = os.getenv("TRIMMER_ALLOWED_EMAIL_DOMAIN", "") if domain is None else domain
+        self.domain = value.strip().lower().lstrip("@")
+
     def allowed(self, email):
-        return email.rsplit("@", 1)[-1] == "pw.live"
+        return not self.domain or email.rsplit("@", 1)[-1].lower() == self.domain
 
 
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
@@ -69,9 +74,9 @@ class DesktopAuthService(AuthService):
     scopes = "openid email"
     offline = False
 
-    def __init__(self, settings, *, clock=time.time, token_verifier=None, proxy_factory=PWSession):
+    def __init__(self, settings, *, clock=time.time, token_verifier=None, proxy_factory=GatewaySession, allowed_domain=None):
         settings.validate()
-        super().__init__(settings, PWDomain(), clock=clock, token_verifier=token_verifier)
+        super().__init__(settings, EmailDomain(allowed_domain), clock=clock, token_verifier=token_verifier)
         port = urlsplit(settings.base_url).port
         self.cookie_name = f"trimmer_desktop_session_{port}"
         self.flow_cookie_name = f"trimmer_desktop_login_{port}"

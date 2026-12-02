@@ -76,7 +76,7 @@ def rollback(data):
 def configure(resource, data, payload, version):
     os.environ['TRIMMER_DATA_DIR'] = str(data)
     os.environ['TRIMMER_APP_VERSION'] = version
-    os.environ['TRIMMER_AUTH'] = 'pw-desktop'
+    os.environ['TRIMMER_AUTH'] = 'desktop'
     os.environ['TRIMMER_DESKTOP_OAUTH_FILE'] = str(resource / 'desktop-oauth.json')
     os.environ['PATH'] = str(resource / 'bin') + os.pathsep + os.environ.get('PATH', '')
     sys.dont_write_bytecode = True
@@ -99,7 +99,7 @@ def serve(port):
     (data / 'logs').mkdir(exist_ok=True)
     stream = (data / 'logs' / 'desktop-startup.log').open('w', encoding='utf-8', buffering=1)
     sys.stdout = sys.stderr = stream
-    sys.argv = ['app.py', '--auth', 'pw-desktop', '--host', '127.0.0.1', '--port', str(port), '--no-browser']
+    sys.argv = ['app.py', '--auth', 'desktop', '--host', '127.0.0.1', '--port', str(port), '--no-browser']
     try:
         runpy.run_path(str(payload / 'app.py'), run_name='__main__')
     except BaseException as exc:
@@ -114,7 +114,7 @@ def smoke_test(target):
     configure(resource, data, payload, version)
     import importlib
     app = importlib.import_module('app')
-    from pw_desktop_auth import DesktopSettings, make_desktop_server
+    from desktop_auth import DesktopSettings, make_desktop_server
     from fastapi.testclient import TestClient
     from lecture_trimmer.server.api import mount_web, signed_in_resolver
     from lecture_trimmer.server.jobs import JobStore, Scheduler
@@ -122,7 +122,7 @@ def smoke_test(target):
     server = make_desktop_server(settings)
     scheduler = Scheduler(JobStore(data / 'smoke-jobs'))
     mount_web(server, scheduler, resolve_user=signed_in_resolver(server.state.trimmer_auth),
-              base_url=settings.base_url, mode='pw-desktop')
+              base_url=settings.base_url, mode='desktop')
     with TestClient(server, base_url=settings.base_url) as client:
         home = client.get('/')
         assert home.status_code == 200 and 'Make time for learning' in home.text
