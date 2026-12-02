@@ -14,7 +14,9 @@ def public_message(exc) -> str:
     quota_error = getattr(classifier, "ProviderQuotaError", ())
     if isinstance(exc, quota_error):
         return exc.public_message
-    from lecture_trimmer.integrations.pw_proxy import ProxyCallError
+    from lecture_trimmer.integrations.pw_proxy import IncompleteResponse, ProxyCallError
+    if isinstance(exc, IncompleteResponse):
+        return exc.public_message
     if isinstance(exc, ProxyCallError):
         if exc.category == 'access':
             return "Your access could not be verified. Sign in again and retry."
@@ -23,7 +25,7 @@ def public_message(exc) -> str:
         return "The AI service is unavailable. Please try again later."
     from lecture_trimmer.analysis.lesson_classifier import StudyReviewRequired
     if isinstance(exc, StudyReviewRequired):
-        return "Some teaching sections need another review. Enable selected-frame review and retry. No new videos were exported."
+        return "Some teaching sections need another review. Retry the lecture; if it happens again, send a support report. No new videos were exported."
     from lecture_trimmer.media.audio import AudioExtractionError
     if isinstance(exc, AudioExtractionError):
         return "We could not read this video's audio. Try another copy of the video."

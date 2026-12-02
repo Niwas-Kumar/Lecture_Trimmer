@@ -327,3 +327,24 @@ class CompleteExportCacheTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DissolveTests(unittest.TestCase):
+    def test_dissolve_only_at_real_cuts_and_audio_stays_continuous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "lecture.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=12",
+                            "-f", "lavfi", "-i", "sine=frequency=300:sample_rate=48000:duration=12",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(source)],
+                           check=True)
+            # 0-3 and 3-5 touch (no cut there); 5 -> 7 and 9 -> 10 are real cuts.
+            ranges = [KeepRange(start=0, end=3), KeepRange(start=3, end=5), KeepRange(start=7, end=9),
+                      KeepRange(start=10, end=12)]
+            out = root / "out.mp4"
+            cutter.cut_and_join(source, ranges, out, root, encoder="libx264", dissolve=0.4)
+            # Two real cuts, each 0.4 s shorter; validate_export inside already checked audio coverage.
+            self.assertAlmostEqual(cutter.probe_duration(out), 9 - 0.8, delta=0.1)
+            plain = root / "plain.mp4"
+            cutter.cut_and_join(source, ranges, plain, root, encoder="libx264")
+            self.assertAlmostEqual(cutter.probe_duration(plain), 9, delta=0.1)

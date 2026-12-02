@@ -35,7 +35,9 @@ def _web_scheduler():
 
 
 def _speech_label():
-    return "Groq Whisper Turbo" if config.GROQ_API_KEY else "Groq key missing"
+    if config.SPEECH_ENGINE == "pw-transcribe":
+        return "Gemini Transcribe via PW"
+    return "Groq Whisper" if config.GROQ_API_KEY else "Groq key missing"
 
 
 def _basic_auth_middleware(user, password):

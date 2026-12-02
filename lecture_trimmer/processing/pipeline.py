@@ -15,13 +15,16 @@ from lecture_trimmer.analysis.classifier import build_units, classify
 from lecture_trimmer.media.cutter import RENDER_VERSION, cut_and_join, keyframe_times, partition_plans, select_encoder, snap_to_keyframes
 from lecture_trimmer.processing.editor import build_keep_list, exclude_ranges, snap_to_speech
 from lecture_trimmer.models import KeepRange, Transcript
-from lecture_trimmer.media.transcriber import (BACKEND as SPEECH_BACKEND, fit_segments_to_source,
-                                               normalise_language, transcribe)
+from lecture_trimmer.media.transcriber import (BACKEND as SPEECH_BACKEND, PW_PIECES_VERSION, engine_model,
+                                               fit_segments_to_source, normalise_language, speech_engine,
+                                               transcribe)
 from lecture_trimmer.analysis.prompts import VERSION
 from lecture_trimmer.processing.job_control import check_cancelled, ProcessingCancelled
 
 logger = logging.getLogger("trimmer")
-OUTPUT_TITLES = {"questions": "Question solving", "theory": "Theory", "combined": "Theory + questions"}
+OUTPUT_TITLES = {"questions": "Question solving", "theory": "Theory", "combined": "Theory + questions",
+                 "revision": "Revision one-shot"}
+DEFAULT_OUTPUTS = ("questions", "theory", "combined")  # revision costs an extra request; only on request
 QUESTION_LABELS = {"worked_example", "doubt_solving"}
 THEORY_LABELS = {"core_teaching", "low_density_teaching"}
 
@@ -58,21 +61,36 @@ def snapshot_source(video, notify):
 _LEGACY_KEY_FIELDS = ["saaras:v4", None, "unknown", "auto", "large-v3-turbo"]
 
 
-def transcript_cache(video: Path, language: str | None) -> Path:
+def transcript_cache(video: Path, language: str | None, engine: str = SPEECH_BACKEND) -> Path:
     stat = video.stat()
-    signature = [str(video.resolve()), stat.st_size, stat.st_mtime_ns, SPEECH_BACKEND,
-                 normalise_language(language), config.GROQ_ASR_MODEL, *_LEGACY_KEY_FIELDS,
-                 os.getenv("WHISPER_MODEL_CPU", "large-v3-turbo" if config.FROZEN else "small")]
+    if engine == SPEECH_BACKEND:
+        signature = [str(video.resolve()), stat.st_size, stat.st_mtime_ns, SPEECH_BACKEND,
+                     normalise_language(language), config.GROQ_ASR_MODEL, *_LEGACY_KEY_FIELDS,
+                     os.getenv("WHISPER_MODEL_CPU", "large-v3-turbo" if config.FROZEN else "small")]
+    else:
+        signature = [str(video.resolve()), stat.st_size, stat.st_mtime_ns, engine,
+                     normalise_language(language), engine_model(engine), PW_PIECES_VERSION]
     digest = hashlib.sha256(json.dumps(signature).encode()).hexdigest()[:24]
     return config.TEMP_DIR / f"transcript_{digest}.json"
 
 
-def get_transcript(video: Path, language: str | None, fresh: bool, progress=None) -> Transcript:
+def saved_transcript(video: Path, language: str | None, engine: str) -> Path | None:
+    """The saved transcript to reuse: this engine's, else an earlier Groq one (already paid for)."""
+    for candidate in dict.fromkeys([engine, SPEECH_BACKEND]):
+        path = transcript_cache(video, language, candidate)
+        if path.exists():
+            return path
+    return None
+
+
+def get_transcript(video: Path, language: str | None, fresh: bool, progress=None, provider_session=None) -> Transcript:
     notify = progress or (lambda fraction, desc: logger.info(desc))
-    cache = transcript_cache(video, language)
-    if cache.exists() and not fresh:
+    engine = speech_engine(provider_session)
+    cache = transcript_cache(video, language, engine)
+    saved_path = None if fresh else saved_transcript(video, language, engine)
+    if saved_path:
         notify(0.1, "Using the saved transcript…")
-        saved = Transcript.model_validate_json(cache.read_text(encoding="utf-8"))
+        saved = Transcript.model_validate_json(saved_path.read_text(encoding="utf-8"))
         # Transcripts saved before segment timing was fitted to the source can overhang its end.
         return saved.model_copy(update={"segments": fit_segments_to_source(saved.segments, saved.duration)})
     with tempfile.TemporaryDirectory(prefix="audio_", dir=config.TEMP_DIR) as work:
@@ -81,7 +99,8 @@ def get_transcript(video: Path, language: str | None, fresh: bool, progress=None
                             progress=lambda f, desc: notify(.08 + .07*f, desc))
         notify(0.15, "Transcribing the lecture. Long recordings can take several minutes…")
         transcript = transcribe(wav, language, cache_dir=cache.with_suffix(''), use_cache=not fresh,
-                                progress=lambda f, desc: notify(None if f is None else .15 + .20*f, desc))
+                                progress=lambda f, desc: notify(None if f is None else .15 + .20*f, desc),
+                                provider_session=provider_session)
     staging = cache.with_name(f"{cache.name}.{uuid.uuid4().hex}.partial")
     try:
         staging.write_text(transcript.model_dump_json(indent=1), encoding="utf-8")
@@ -92,7 +111,8 @@ def get_transcript(video: Path, language: str | None, fresh: bool, progress=None
 
 
 def plan_outputs(units, labels, transcript, duration, mode="balanced", *, min_gap=None,
-                 padding=None, combined_labels=None, pauses=None, tighten=False, tightened=None):
+                 padding=None, combined_labels=None, pauses=None, tighten=False, tightened=None,
+                 revision_ids=None, keep_whole_pauses=()):
     """Plan kept ranges. With measured `pauses`, cuts land on silence and, if
     `tighten`, long dead air inside kept speech is shortened (seconds saved per
     output are written into `tightened`)."""
@@ -100,14 +120,19 @@ def plan_outputs(units, labels, transcript, duration, mode="balanced", *, min_ga
     if hasattr(labels, "activities"):
         from lecture_trimmer.processing.lesson_planner import plan_activities
         planned = plan_activities(units, labels, duration,
-            settings["edge_padding"] if padding is None else padding, combined_labels)[0]
+            settings["edge_padding"] if padding is None else padding, combined_labels,
+            bridge_seconds=settings["bridge_seconds"], words=getattr(transcript, "words", None),
+            revision_ids=revision_ids)[0]
         if pauses:
             from lecture_trimmer.media.pauses import snap_to_pauses, tighten_pauses
+            pause_rule = config.pause_settings(mode, getattr(labels, "subject", None))
             for kind, ranges in planned.items():
                 ranges = snap_to_pauses(ranges, pauses)
                 if tighten:
-                    ranges, saved = tighten_pauses(ranges, pauses, min_pause=settings["pause_min"],
-                                                   keep=settings["pause_keep"])
+                    whole = set(keep_whole_pauses) if kind == "revision" else set()
+                    usable = [p for p in pauses if p not in whole]  # silent board writing stays whole
+                    ranges, saved = tighten_pauses(ranges, usable, min_pause=pause_rule["pause_min"],
+                                                   keep=pause_rule["pause_keep"])
                     if tightened is not None:
                         tightened[kind] = saved
                 planned[kind] = [KeepRange(start=max(0, r.start), end=min(duration, r.end))
@@ -137,13 +162,13 @@ def plan_outputs(units, labels, transcript, duration, mode="balanced", *, min_ga
     return result
 
 
-def complete_export_key(source_digest, encoder, cut_style, ranges):
+def complete_export_key(source_digest, encoder, cut_style, ranges, dissolve=0.0):
     """Only identical source bytes and ordered render plans may share finished media."""
     if cut_style != "smooth" or not encoder:
         return None
     signature = {"cache_version": 1, "source_sha256": source_digest,
                  "render_version": RENDER_VERSION, "encoder": encoder, "cut_style": cut_style,
-                 "ranges": [[r.start, r.end] for r in ranges]}
+                 "ranges": [[r.start, r.end] for r in ranges], **({"dissolve": dissolve} if dissolve else {})}
     return hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -234,19 +259,52 @@ def save_complete_export(cache_root, key, out, duration, encoder):
         manifest_staging.unlink(missing_ok=True)
 
 
+def export_output(video, ranges, out, *, cut_style, encoder, progress, render_cache, completed_cache, dissolve=0.0):
+    """Render one video (or reuse an identical verified one); returns its output fields."""
+    dissolve = dissolve if cut_style == "smooth" else 0.0
+    export_key = complete_export_key(video.stem, encoder, cut_style, ranges, dissolve)
+    reused = reuse_complete_export(completed_cache, export_key, out)
+    if reused:
+        progress(1, "Reused the previously verified video")
+        item = dict(path=str(out.resolve()), duration=reused["duration"], status="ready",
+                    export_cache="reused", encoder=reused["encoder"])
+    else:
+        cut_and_join(video, ranges, out, style=cut_style, progress=progress,
+                     cache_dir=render_cache, encoder=encoder, dissolve=dissolve)
+        item = dict(path=str(out.resolve()), duration=probe_duration(out), status="ready",
+                    export_cache="not_reused")
+        if cut_style == "smooth":
+            try:
+                # Hardware rendering can fall back to software. Cache the
+                # actual encoder instead of claiming the requested encoder.
+                actual_encoder = _finished_export_encoder(out)
+                item["encoder"] = actual_encoder
+                actual_key = complete_export_key(video.stem, actual_encoder, cut_style, ranges, dissolve)
+                save_complete_export(completed_cache, actual_key, out, item["duration"], actual_encoder)
+            except Exception:
+                # A cache write is an optimization, not a reason to hide a
+                # successfully validated output from its owner.
+                logger.warning("Could not cache completed export; the video is ready", exc_info=True)
+    item["audio_continuity"] = "passed" if cut_style == "smooth" else "not_checked_stream_copy"
+    return item
+
+
 def process_video(video: Path, *, outputs=None, mode="balanced", context="", language=None,
                   classifier=config.CLASSIFIER_BACKEND, cut_style="smooth",
                   fresh=False, dry_run=False, min_gap=None, padding=None,
                   combined_labels=None, combined_out: Path | None = None, progress=None, on_result=None,
-                  owner_id=None, visual_review=False, provider_session=None, stage_gate=None):
-    """`stage_gate(name)` (optional) is a context manager that admits this lecture into
+                  owner_id=None, visual_review=False, provider_session=None, stage_gate=None, course=""):
+    """`course`: the chapters a revision one-shot covers (e.g. from the imported sheet).
+    `stage_gate(name)` (optional) is a context manager that admits this lecture into
     the 'prepare', 'transcribe', 'analyse' and 'render' stages; the job scheduler uses
     it to run several lectures as an assembly line."""
     from contextlib import nullcontext
     gate = stage_gate or (lambda name: nullcontext())
-    selected = list(OUTPUT_TITLES) if outputs is None else list(dict.fromkeys(outputs))
+    selected = list(DEFAULT_OUTPUTS) if outputs is None else list(dict.fromkeys(outputs))
     if not selected or any(k not in OUTPUT_TITLES for k in selected):
         raise ValueError("Choose at least one valid output video")
+    if "revision" in selected:
+        mode = "revision"  # stricter edit: revision viewers have studied the chapter before
     if mode not in config.MODES or cut_style not in {"smooth", "fast"}:
         raise ValueError("Unknown trim mode or cut style")
     if combined_labels and not set(combined_labels) <= (QUESTION_LABELS | THEORY_LABELS):
@@ -304,16 +362,20 @@ def process_video(video: Path, *, outputs=None, mode="balanced", context="", lan
     try:
         try:
             stage_started = time.perf_counter()
-            reused_transcript = cache.exists() and not fresh
-            report["transcription"] = {"backend": SPEECH_BACKEND, "model": config.GROQ_ASR_MODEL,
-                                       "reused": reused_transcript}
+            engine = speech_engine(provider_session)
+            reused_path = None if fresh else saved_transcript(video, language, engine)
+            if reused_path is not None and reused_path != transcript_cache(video, language, engine):
+                engine = SPEECH_BACKEND  # An earlier Groq transcript is reused instead of paying again.
+            report["transcription"] = {"backend": engine, "model": engine_model(engine),
+                                       "reused": reused_path is not None}
             save_report()
             with gate("transcribe"):
-                transcript = get_transcript(video, language, fresh, progress=notify)
+                transcript = get_transcript(video, language, fresh, progress=notify,
+                                            provider_session=provider_session)
             report["timings"]["transcription_seconds"] = time.perf_counter()-stage_started
             from lecture_trimmer.media.transcript_export import write_transcript_files
             report['transcript_files'] = write_transcript_files(
-                transcript, job_dir, video_name=original.name, backend=SPEECH_BACKEND, model=config.GROQ_ASR_MODEL)
+                transcript, job_dir, video_name=original.name, backend=engine, model=engine_model(engine))
             save_report()
             notify(0.34, "Measuring pauses in the audio…")
             units = build_units(transcript, unit_seconds=config.MODES[mode]["unit_seconds"])
@@ -333,7 +395,7 @@ def process_video(video: Path, *, outputs=None, mode="balanced", context="", lan
             with gate("analyse"):
                 notify(0.35, "Identifying theory and complete question-solving sections…")
                 labels = classify(units, context=context, backend=classifier, mode=mode, use_cache=not fresh,
-                                  progress=lambda f, desc: notify(.35 + .2*f, desc),
+                                  progress=lambda f, desc: notify(None if f is None else .35 + .2*f, desc),
                                   warnings=report["warnings"], video=video, visual_review=visual_review,
                                   pauses=pause_markers(units, pauses),
                                   **({"provider_session": provider_session} if provider_session is not None else {})) if units else {}
@@ -346,10 +408,42 @@ def process_video(video: Path, *, outputs=None, mode="balanced", context="", lan
             save_report()
             raise
         tightened = {}
+        revision_ids, keep_whole = None, []
+        if "revision" in selected and hasattr(labels, "activities"):
+            from lecture_trimmer.processing import revision
+            with gate("analyse"):
+                revision_ids, report["revision"] = revision.pick_revision_activities(
+                    units, labels.activities, context=context, scope=course, provider_session=provider_session,
+                    backend=classifier, warnings=report["warnings"], notify=notify)
+            save_report()
+        tighten = config.TIGHTEN_PAUSES and cut_style == "smooth"
         planned = plan_outputs(units, labels, transcript, duration, mode,
                                min_gap=min_gap, padding=padding, combined_labels=combined_labels,
-                               pauses=pauses, tightened=tightened,
-                               tighten=config.TIGHTEN_PAUSES and cut_style == "smooth")
+                               pauses=pauses, tightened=tightened, tighten=tighten, revision_ids=revision_ids)
+        if revision_ids is not None and tighten and pauses and config.REVISION_BOARD_CHECK:
+            from lecture_trimmer.media.pauses import snap_to_pauses
+            from lecture_trimmer.processing import revision
+            untightened = plan_outputs(units, labels, transcript, duration, mode, min_gap=min_gap,
+                                       padding=padding, pauses=pauses, revision_ids=revision_ids)["revision"]
+            rule = config.pause_settings(mode, getattr(labels, "subject", None))
+            candidates = revision.candidate_pauses(untightened, pauses, rule["pause_min"])
+            with gate("analyse"):
+                keep_whole, board = revision.board_writing_pauses(
+                    video, candidates, provider_session=provider_session, backend=classifier,
+                    warnings=report["warnings"], notify=notify)
+            board["kept_seconds"] = round(sum(p.length - rule["pause_keep"] for p in keep_whole), 1)
+            report.setdefault("revision", {})["board_check"] = board
+            if keep_whole:
+                planned = plan_outputs(units, labels, transcript, duration, mode,
+                                       min_gap=min_gap, padding=padding, combined_labels=combined_labels,
+                                       pauses=pauses, tightened=tightened, tighten=tighten,
+                                       revision_ids=revision_ids, keep_whole_pauses=keep_whole)
+            save_report()
+        if revision_ids is not None and "revision" in planned:
+            from lecture_trimmer.processing import revision
+            planned["revision"], joined = revision.join_short_fragments(
+                planned["revision"], config.REVISION_MIN_FRAGMENT_SECONDS, config.REVISION_FRAGMENT_BRIDGE_SECONDS)
+            report.setdefault("revision", {})["fragments_joined_seconds"] = round(joined, 1)
         if cut_style == "fast":
             keyframes = keyframe_times(video)
             snapped = {k: snap_to_keyframes(r, video, keyframes=keyframes, duration=duration)
@@ -375,7 +469,9 @@ def process_video(video: Path, *, outputs=None, mode="balanced", context="", lan
             from lecture_trimmer.processing.lesson_planner import plan_activities
             import statistics
             _, contexts = plan_activities(units, labels, duration,
-                config.MODES[mode]["edge_padding"] if padding is None else padding, combined_labels)
+                config.MODES[mode]["edge_padding"] if padding is None else padding, combined_labels,
+                bridge_seconds=config.MODES[mode]["bridge_seconds"], words=getattr(transcript, "words", None),
+                revision_ids=revision_ids)
             report["activities"] = [a.model_dump(mode="json") for a in labels.activities]
             report["passage_edits"] = [e.model_dump(mode="json") for e in labels.edits]
             report["visual_evidence"] = labels.evidence
@@ -434,30 +530,10 @@ def process_video(video: Path, *, outputs=None, mode="balanced", context="", lan
                         notify(0.55 + 0.4 * (i + fraction) / len(selected), f"{OUTPUT_TITLES[kind]} — {desc}")
                     item["status"] = "rendering"
                     save_report()
-                    export_key = complete_export_key(video.stem, encoder, cut_style, render_plans[kind])
-                    reused = reuse_complete_export(completed_cache, export_key, out)
-                    if reused:
-                        export_progress(1, "Reused the previously verified video")
-                        item.update(path=str(out.resolve()), duration=reused["duration"], status="ready",
-                                    export_cache="reused", encoder=reused["encoder"])
-                    else:
-                        cut_and_join(video, render_plans[kind], out, style=cut_style, progress=export_progress,
-                                     cache_dir=render_cache, encoder=encoder)
-                        item.update(path=str(out.resolve()), duration=probe_duration(out), status="ready",
-                                    export_cache="not_reused")
-                        if cut_style == "smooth":
-                            try:
-                                # Hardware rendering can fall back to software. Cache the
-                                # actual encoder instead of claiming the requested encoder.
-                                actual_encoder = _finished_export_encoder(out)
-                                item["encoder"] = actual_encoder
-                                actual_key = complete_export_key(video.stem, actual_encoder, cut_style, render_plans[kind])
-                                save_complete_export(completed_cache, actual_key, out, item["duration"], actual_encoder)
-                            except Exception:
-                                # A cache write is an optimization, not a reason to hide a
-                                # successfully validated output from its owner.
-                                logger.warning("Could not cache completed export; the video is ready", exc_info=True)
-                    item["audio_continuity"] = "passed" if cut_style == "smooth" else "not_checked_stream_copy"
+                    item.update(export_output(video, render_plans[kind], out, cut_style=cut_style, encoder=encoder,
+                                              progress=export_progress, render_cache=render_cache,
+                                              completed_cache=completed_cache,
+                                              dissolve=config.REVISION_DISSOLVE_SECONDS if kind == "revision" else 0.0))
                 except Exception as exc:
                     from lecture_trimmer.runtime.diagnostics import record_error
                     reference = record_error(exc, stage=f'export-{kind}', owner=owner_id)

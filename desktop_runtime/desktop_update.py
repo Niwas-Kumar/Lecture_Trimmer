@@ -98,29 +98,48 @@ def read_release_config():
     path = RESOURCE_ROOT / 'release-config.json'
     return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
 
-def download_url(value):
-    """Accept a Drive share link or a fixed HTTPS release endpoint."""
+def drive_file_id(value):
+    """The file ID of a Drive share link; '' for any other HTTPS link."""
     p = urlsplit(value.strip())
     if p.scheme != 'https' or p.username or p.password or not p.hostname or p.port not in (None, 443):
         raise UpdateError('Use an HTTPS update-file link from the tool owner.')
-    if p.hostname == 'drive.google.com':
-        match = re.search(r'/file/d/([A-Za-z0-9_-]+)', p.path)
-        file_id = match.group(1) if match else parse_qs(p.query).get('id', [''])[0]
-        if not re.fullmatch(r'[A-Za-z0-9_-]{10,150}', file_id):
-            raise UpdateError('Use the shared latest.json file link, not the Drive folder link.')
-        return f'https://drive.google.com/uc?export=download&id={file_id}'
-    return value.strip()
+    if p.hostname != 'drive.google.com':
+        return ''
+    match = re.search(r'/file/d/([A-Za-z0-9_-]+)', p.path)
+    file_id = match.group(1) if match else parse_qs(p.query).get('id', [''])[0]
+    if not re.fullmatch(r'[A-Za-z0-9_-]{10,150}', file_id):
+        raise UpdateError('Use the shared latest.json file link, not the Drive folder link.')
+    return file_id
 
-def fetch(url, target, max_bytes):
+def download_url(value):
+    """Anonymous download address: a Drive share link becomes its direct-download form."""
+    file_id = drive_file_id(value)
+    return f'https://drive.google.com/uc?export=download&id={file_id}' if file_id else value.strip()
+
+DRIVE_API = 'https://www.googleapis.com/drive/v3/files/'
+
+def fetch(url, target, max_bytes, token=''):
     import requests
     # Validate every redirect, and allow only HTTPS. Downloads never execute directly.
-    current = download_url(url)
+    file_id = drive_file_id(url)
+    if file_id and token:
+        # Read the file as the signed-in person: only accounts the owner shared it with succeed.
+        current = f'{DRIVE_API}{file_id}?alt=media&supportsAllDrives=true'
+    else:
+        current = download_url(url)
     for _ in range(8):
-        with requests.get(current, stream=True, timeout=(10, 45), allow_redirects=False) as response:
+        signed_in = token and current.startswith(DRIVE_API)
+        headers = {'Authorization': f'Bearer {token}'} if signed_in else {}
+        with requests.get(current, stream=True, timeout=(10, 45), allow_redirects=False, headers=headers) as response:
             if response.is_redirect:
                 from urllib.parse import urljoin
                 current = download_url(urljoin(current, response.headers['Location']))
                 continue
+            if signed_in and response.status_code == 401:
+                raise UpdateError('Your Google sign-in has expired. Sign out, sign in again, then check for updates.')
+            if signed_in and response.status_code in (403, 404):
+                raise UpdateError('Your account does not have access to the update files. '
+                                  'Ask the tool owner to share the update folder with your PW account.')
             response.raise_for_status()
             size = 0
             with target.open('wb') as dst:
@@ -183,7 +202,7 @@ def atomic_json(path, value):
     staging.write_text(json.dumps(value, indent=2), encoding='utf-8')
     os.replace(staging, path)
 
-def check_and_stage(channel=''):
+def check_and_stage(token=''):
     global _updating
     if not FROZEN:
         return 'Updates are available in the installed desktop app. This copy runs from source.'
@@ -193,29 +212,26 @@ def check_and_stage(channel=''):
         _updating = True
     try:
         cfg = read_release_config()
-        settings_path = DATA_ROOT / 'update-settings.json'
-        saved = json.loads(settings_path.read_text()) if settings_path.exists() else {}
-        url = channel.strip() or saved.get('manifest_url') or cfg.get('manifest_url')
+        url = cfg.get('manifest_url')
         if not url:
-            return 'The owner has not published the update link yet. Add the latest.json file link in Update settings.'
+            return 'This copy has no update link built in. Install the latest Setup from the tool owner.'
         work = DATA_ROOT / 'updates'
         work.mkdir(parents=True, exist_ok=True)
         manifest = work / 'download.json'
-        fetch(url, manifest, 1_000_000)
+        fetch(url, manifest, 1_000_000, token)
         try:
             envelope = json.loads(manifest.read_text(encoding='utf-8-sig'))
         except (ValueError, UnicodeError):
-            raise UpdateError('The update file is not readable. Ask the owner to check its Drive sharing settings.') from None
+            raise UpdateError('The update file is not readable. Sign in again, or ask the owner to share '
+                              'the update folder with your PW account.') from None
         release = verify_manifest(envelope, cfg['public_key'])
-        if channel.strip():
-            atomic_json(settings_path, {'manifest_url': channel.strip()})
         if version_tuple(release['version']) <= version_tuple(VERSION):
             return f'You are up to date (v{VERSION}).'
         size = release['archive']['size']
         if not isinstance(size, int) or not 0 < size <= 50_000_000:
             raise UpdateError('The update download size is invalid.')
         archive = work / 'application.zip'
-        fetch(release['archive']['url'], archive, size)
+        fetch(release['archive']['url'], archive, size, token)
         stage_archive(archive, envelope, cfg['public_key'], DATA_ROOT / 'versions')
         atomic_json(DATA_ROOT / 'pending-update.json', {'version': release['version']})
         return f'Update v{release["version"]} is ready. Close Lecture Trimmer and reopen it to apply. Your videos and saved work are preserved.'

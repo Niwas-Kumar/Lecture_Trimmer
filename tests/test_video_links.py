@@ -187,6 +187,12 @@ class PublicAddressTests(unittest.TestCase):
         with self.assertRaises(links.LinkError):
             links.check_public("https://user:pass@example.com/a.mp4")
 
+    def test_vpn_dns_addresses_are_allowed(self):
+        # A VPN or secure-DNS filter answers public names from 100.64/10 or 198.18/15.
+        for address in ("100.64.1.24", "198.18.0.7"):
+            with patch.object(links.socket, "getaddrinfo", return_value=[(2, 1, 6, "", (address, 443))]):
+                links.check_public("https://d1.cloudfront.net/v/lecture_720p.mp4")
+
     def test_redacted_link_never_contains_the_signature(self):
         url = "https://d1.cloudfront.net/v/lecture_720p.mp4?Expires=1&Signature=abc&Key-Pair-Id=K#t=5"
         self.assertEqual(links.redacted(url), "https://d1.cloudfront.net/v/lecture_720p.mp4")

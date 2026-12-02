@@ -25,6 +25,30 @@ class PWGeminiResponse:
     parsed: object = None
 
 
+# Gemini's fixed finish reasons are safe to log; nothing else from the reply is.
+FINISH_REASONS = {"STOP", "MAX_TOKENS", "SAFETY", "RECITATION", "LANGUAGE", "OTHER", "BLOCKLIST",
+                  "PROHIBITED_CONTENT", "SPII", "MALFORMED_FUNCTION_CALL", "IMAGE_SAFETY", "UNEXPECTED_TOOL_CALL"}
+
+
+class IncompleteGeminiReply(ValueError):
+    """The reply had no usable text; `finish_reason` is Gemini's fixed enum value."""
+    def __init__(self, message, finish_reason=None):
+        super().__init__(message)
+        self.finish_reason = finish_reason if finish_reason in FINISH_REASONS else None
+
+
+class IncompleteResponse(RuntimeError):
+    """Raised to the classifier so it can shrink the request instead of failing the lecture."""
+    def __init__(self, finish_reason=None):
+        self.finish_reason = finish_reason
+        if finish_reason == "MAX_TOKENS":
+            self.public_message = ("The AI's answer was too long for one request and was cut off. The lecture "
+                                   "is analysed in smaller sections automatically; retry if it failed again.")
+        else:
+            self.public_message = "The AI returned an incomplete answer. Retry once; saved analysis is preserved."
+        super().__init__(self.public_message)
+
+
 def response_structure(value, depth=0):
     """Diagnostic shape only: no text, tokens, account details, or field values."""
     if depth >= 5:
@@ -36,6 +60,45 @@ def response_structure(value, depth=0):
     if isinstance(value, list):
         return [response_structure(value[0], depth+1)] if value else []
     return type(value).__name__
+
+
+def _gemini_data(payload):
+    if isinstance(payload, dict) and "candidates" not in payload:
+        for key in ("response", "result", "data"):
+            if isinstance(payload.get(key), dict) and "candidates" in payload[key]:
+                return payload[key]
+    return payload if isinstance(payload, dict) else {}
+
+
+def token_counts(payload):
+    """Integer token counts only (prompt, answer, thinking): safe to log, useful for a cut-off reply."""
+    usage = _gemini_data(payload).get("usageMetadata") or {}
+    counts = {key: usage.get(name) for key, name in (("prompt", "promptTokenCount"), ("answer", "candidatesTokenCount"),
+                                                       ("thinking", "thoughtsTokenCount"))}
+    return "tokens " + " ".join(f"{key}={value}" for key, value in counts.items() if isinstance(value, int)) if any(
+        isinstance(v, int) for v in counts.values()) else "tokens unknown"
+
+
+def keep_incomplete_reply(payload, task_id=""):
+    """Keep the cut-off text locally (like rejected replies) so the cause can be read without paying again."""
+    try:
+        import lecture_trimmer.config as config
+        texts = []
+        for candidate in _gemini_data(payload).get("candidates") or []:
+            for part in ((candidate or {}).get("content") or {}).get("parts") or []:
+                if isinstance(part, dict) and isinstance(part.get("text"), str) and part.get("thought") is not True:
+                    texts.append(part["text"])
+        if not texts:
+            return None
+        folder = config.TEMP_DIR / "rejected_replies"
+        folder.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9_-]", "", task_id or "")[:40] or "reply"
+        path = folder / f"incomplete_{safe}_{int(time.time())}.txt"
+        path.write_text("".join(texts), encoding="utf-8")
+        return path
+    except Exception:
+        logger.warning("Could not keep the incomplete reply for diagnosis")
+        return None
 
 
 def parse_gemini_response(payload):
@@ -63,8 +126,9 @@ def parse_gemini_response(payload):
     if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
         raise ValueError("PW Gemini returned no candidate")
     candidate = candidates[0]
-    if candidate.get("finishReason", candidate.get("finish_reason")) != "STOP":
-        raise ValueError("PW Gemini returned an incomplete or blocked response")
+    finish = candidate.get("finishReason", candidate.get("finish_reason"))
+    if finish != "STOP":
+        raise IncompleteGeminiReply("PW Gemini returned an incomplete or blocked response", finish)
     content = candidate.get("content")
     if not isinstance(content, dict) or not isinstance(content.get("parts"), list):
         raise ValueError("PW Gemini returned no text parts")
@@ -197,7 +261,8 @@ class PWSession:
         with self._lock:
             self._active = False
             self._token = ""
-            self._kit._session.update(token="", expiry=0)
+            with self._kit._sessions_lock:
+                self._kit._sessions.clear()
 
     def ensure_allowed(self, *, force=False):
         with self._lock:
@@ -238,12 +303,14 @@ class PWSession:
         self.ensure_allowed(force=True)
         return PWJob(self, self._kit.new_task_id("lecture"))
 
-    def generate(self, *, model, request, task_id, filename, count):
+    def generate(self, *, model, request, task_id, filename, count, native=False):
         from lecture_trimmer.processing.job_control import check_cancelled
         check_cancelled()
         self.ensure_allowed()
+        # native: PW forwards the request and reply unchanged (needed for word timings).
+        call = self._kit.gemini_native if native else self._kit.gemini_generate
         try:
-            return self._kit.gemini_generate(
+            return call(
                 self._token, model=model, request=request, app="Lecture_Trimmer",
                 task_id=task_id, filename=filename, input_unit="No. of requests", count=count,
             )
@@ -270,21 +337,24 @@ class PWJob:
         self.usage = AIUsage()
 
     # A dropped connection or a gateway error never reached the model, so a short
-    # wait and resend is safe and free. Timeouts are not resent here: the request
-    # may still have run (and been billed); callers decide whether to repeat it.
+    # wait and resend is safe and free. A 500 from PW is a passing service error
+    # (four lectures failed on one on 18 Nov 2026); resending one request costs far
+    # less than failing the lecture, whose retry would send it again anyway.
+    # Timeouts are not resent here: the request may still have run (and been
+    # billed); callers decide whether to repeat it.
     RETRY_DELAYS = (3, 10)
 
-    def generate(self, *, model, request):
+    def generate(self, *, model, request, native=False):
         from lecture_trimmer.processing.job_control import interruptible_wait
         for delay in (*self.RETRY_DELAYS, None):
             try:
                 result = self.session.generate(model=model, request=request, task_id=self.task_id,
-                                               filename=self.filename, count=1)
+                                               filename=self.filename, count=1, native=native)
                 break
             except Exception as exc:
                 self.usage.record(model, failed=True)
                 transient = isinstance(exc, ProxyCallError) and (
-                    exc.category == "connection" or exc.code in {502, 503, 504})
+                    exc.category == "connection" or exc.code in {500, 502, 503, 504})
                 if delay is None or not transient:
                     raise
                 logger.info("PW request did not connect; retrying in %s s", delay)
@@ -335,9 +405,12 @@ class PWGeminiClient:
         result = self.job.generate(model=model, request=body)
         try:
             parsed = parse_gemini_response(result)
-        except ValueError:
-            logger.error("PW response format rejected: %s", json.dumps(response_structure(result)))
-            raise RuntimeError("PW Gemini returned an incomplete or unexpected response. Run Check PW connection; saved analysis is preserved.") from None
+        except ValueError as exc:
+            finish = getattr(exc, "finish_reason", None)
+            logger.error("PW response format rejected (finish reason %s, %s): %s", finish or "unknown",
+                         token_counts(result), json.dumps(response_structure(result)))
+            keep_incomplete_reply(result, self.job.task_id)
+            raise IncompleteResponse(finish) from None
         # Only generation content is handed to the SDK. PW already owns usage
         # logging; its envelope/cost metadata is not a Google SDK response field.
         return httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {

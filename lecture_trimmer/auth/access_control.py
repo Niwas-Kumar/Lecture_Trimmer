@@ -187,6 +187,8 @@ class AuthService:
     flow_cookie_name = FLOW_COOKIE
     secure_cookies = True
     desktop = False
+    scopes = "openid email"
+    offline = False  # True also asks Google for a refresh token (desktop updates).
 
     def __init__(self, settings, allowlist, clock=time.time, token_verifier=None):
         self.settings, self.allowlist, self.clock = settings, allowlist, clock
@@ -208,11 +210,14 @@ class AuthService:
                 raise AccessUnavailable("Too many pending sign-ins. Please retry shortly.")
             self._flows[flow] = ({"state": state, "nonce": nonce, "verifier": verifier}, self.clock() + 300)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-        url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+        params = {
             "client_id": self.settings.client_id, "redirect_uri": self.settings.base_url + "/auth/callback",
-            "response_type": "code", "scope": "openid email", "state": state, "nonce": nonce,
+            "response_type": "code", "scope": self.scopes, "state": state, "nonce": nonce,
             "code_challenge": challenge, "code_challenge_method": "S256", "prompt": "select_account",
-        })
+        }
+        if self.offline:
+            params["access_type"] = "offline"
+        url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params)
         return flow, url
 
     def consume_flow(self, cookie, state):
@@ -260,6 +265,15 @@ class AuthService:
                 "client_secret": self.settings.client_secret,
                 "redirect_uri": self.settings.base_url + "/auth/callback",
                 "grant_type": "authorization_code", "code_verifier": flow["verifier"],
+            })
+            response.raise_for_status()
+            return response.json()
+
+    def refresh_access_token(self, refresh_token):
+        with httpx.Client(timeout=15, follow_redirects=False) as client:
+            response = client.post("https://oauth2.googleapis.com/token", data={
+                "client_id": self.settings.client_id, "client_secret": self.settings.client_secret,
+                "refresh_token": refresh_token, "grant_type": "refresh_token",
             })
             response.raise_for_status()
             return response.json()

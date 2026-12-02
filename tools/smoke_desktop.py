@@ -33,7 +33,9 @@ def main():
         parser.error('Install the desktop runtime first, or provide --exe.')
     resource = executable.parent / '_internal'
     release = ROOT / 'releases' / args.version
-    envelope = json.loads((release / 'latest.json').read_text(encoding='utf-8'))
+    channel = release / 'latest-NOT-SIGNED-YET.json'
+    channel = channel if channel.exists() else release / 'latest.json'
+    envelope = json.loads(channel.read_text(encoding='utf-8'))
     runtime = json.loads((resource / 'release-config.json').read_text(encoding='utf-8'))
 
     # Retain this isolated folder and its logs so a failed startup is diagnosable.

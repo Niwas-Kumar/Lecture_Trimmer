@@ -176,7 +176,11 @@ def snap_to_keyframes(ranges: list[KeepRange], video: Path, *,
 
 def cut_and_join(video: Path, ranges: list[KeepRange], out: Path,
                  temp_dir: Path = config.TEMP_DIR, *, style: str = "smooth", progress=None,
-                 cache_dir: Path | None = None, encoder: str | None = None) -> Path:
+                 cache_dir: Path | None = None, encoder: str | None = None, dissolve: float = 0.0) -> Path:
+    """`dissolve` (smooth only): seconds of cross-dissolve at every real cut, the way an
+    editor hides a jump cut. Each dissolve overlaps the last and first `dissolve`
+    seconds of the two pieces (cuts already sit in silences), so the video is
+    `dissolve` seconds shorter per cut."""
     if not ranges:
         raise ValueError("Nothing to keep - refusing to write an empty video")
     if style not in {"smooth", "fast"}:
@@ -196,24 +200,39 @@ def cut_and_join(video: Path, ranges: list[KeepRange], out: Path,
         work = Path(work)
         parts, jobs = [], []
         source_stat = video.stat()
-        for i, r in enumerate(ranges):
+        aligned = []
+        for r in ranges:
             start = round(r.start * fps) / float(fps) if fps else r.start
             end = round(r.end * fps) / float(fps) if fps else r.end
-            length = end - start
+            if end - start > 0:
+                aligned.append((start, end))
+        fade = round(dissolve * float(fps)) / float(fps) if fps and dissolve > 0 else 0.0
+        # A dissolve only at a real cut, and only when both sides can spare it.
+        joins = [bool(fade) and b[0] - a[1] > 1.5 / float(fps) and a[1] - a[0] >= 2 * fade + .2
+                 and b[1] - b[0] >= 2 * fade + .2 for a, b in zip(aligned, aligned[1:])]
+        pieces = []   # (start, end, None) or (a_start, length, b_start) for a dissolve
+        for i, (start, end) in enumerate(aligned):
+            if i and joins[i - 1]:
+                pieces.append((aligned[i - 1][1] - fade, fade, start))
+                start += fade
+            if i < len(joins) and joins[i]:
+                end -= fade
+            pieces.append((start, end - start, None))
+        for i, (start, length, other) in enumerate(pieces):
             if length <= 0:
                 continue
             encoded_length += length
             part = work / f"part{i:04d}.mkv"
             # Immutable source + encoding settings make saved parts safe to reuse on retry.
             signature = [RENDER_VERSION, str(video.resolve()), source_stat.st_size, source_stat.st_mtime_ns,
-                         start, end, style, encoder, str(fps)]
+                         start, start + length, style, encoder, str(fps)] + ([other, "dissolve"] if other is not None else [])
             key = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
             cached = cache_dir / f"{key}.mkv" if cache_dir else None
             if cached and cached.is_file() and cached.stat().st_size > 0:
                 parts.append(cached)
                 continue
             parts.append(cached or part)
-            jobs.append((i, start, length, part, cached))
+            jobs.append((i, start, length, part, cached, other))
         if not parts:
             raise ValueError("Selected ranges are shorter than a video frame; no video can be exported")
 
@@ -227,7 +246,7 @@ def cut_and_join(video: Path, ranges: list[KeepRange], out: Path,
 
         def render_part(job):
             check_cancelled()
-            i, start, length, part, cached = job
+            i, start, length, part, cached, other = job
             if aborted.is_set():
                 raise _RenderAborted("Rendering stopped after another section failed")
 
@@ -239,12 +258,26 @@ def cut_and_join(video: Path, ranges: list[KeepRange], out: Path,
                     done = encoded_length - pending_length + sum(amounts.values())
                     notify(.9 * done / encoded_length,
                            f"Rendering {len(jobs)} sections with {workers} worker(s) — "
-                           f"section {i+1}/{len(ranges)} {desc} ({encoder})")
+                           f"section {i+1}/{len(pieces)} {desc} ({encoder})")
 
             part_progress(0, "starting")
             args = ["-ss", f"{start:.6f}", "-i", str(video), "-t", f"{length:.6f}",
                     "-map", "0:v:0", "-map", "0:a:0"]
-            if style == "smooth":
+            if other is not None:
+                # Cross-dissolve: the end of one piece over the start of the next.
+                video_in = f"setpts=PTS-STARTPTS,fps={fps},pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p,settb=AVTB"
+                audio_in = (f"asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,"
+                            f"aformat=sample_rates=48000:channel_layouts=stereo,apad,atrim=duration={length:.6f}")
+                args = ["-ss", f"{start:.6f}", "-t", f"{length:.6f}", "-i", str(video),
+                        "-ss", f"{other:.6f}", "-t", f"{length:.6f}", "-i", str(video),
+                        "-filter_complex",
+                        f"[0:v]{video_in}[va];[1:v]{video_in}[vb];"
+                        f"[va][vb]xfade=transition=fade:duration={length:.6f}:offset=0,format=yuv420p[v];"
+                        f"[0:a]{audio_in}[aa];[1:a]{audio_in}[ab];"
+                        f"[aa][ab]acrossfade=d={length:.6f},atrim=duration={length:.6f}[a]",
+                        "-map", "[v]", "-map", "[a]", "-t", f"{length:.6f}", *ENCODERS[encoder],
+                        "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
+            elif style == "smooth":
                 fade = min(0.04, length / 4)
                 args += ["-vf", f"setpts=PTS-STARTPTS,fps={fps},pad=ceil(iw/2)*2:ceil(ih/2)*2",
                          "-af", (f"asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,apad,atrim=duration={length:.6f},"
@@ -304,7 +337,7 @@ def cut_and_join(video: Path, ranges: list[KeepRange], out: Path,
             # stopped before a consistent software retry; cached successes survive.
             logger.warning("Hardware export failed; retrying with libx264", exc_info=True)
             return cut_and_join(video, ranges, out, temp_dir, style=style, progress=progress,
-                                cache_dir=cache_dir, encoder="libx264")
+                                cache_dir=cache_dir, encoder="libx264", dissolve=dissolve)
         list_file = work / "concat.txt"
         # Cache paths are server-generated but the workspace may contain an apostrophe.
         def concat_path(path):
@@ -317,6 +350,8 @@ def cut_and_join(video: Path, ranges: list[KeepRange], out: Path,
                   if style == "smooth" else ["-c", "copy"])
         pending = work / "result.mp4"
         notify(0.9, "Joining sections and preparing the final video…")
+        if style == "smooth":
+            total_length = encoded_length
         run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(list_file),
                     *codecs, "-movflags", "+faststart", str(pending)], duration=total_length,
                     progress=lambda f, d: notify(.9 + .085*f, "Joining video — " + d))

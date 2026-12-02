@@ -23,10 +23,10 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("private reasoning", json.dumps(response_structure(response)))
         self.assertNotIn("convenience text", json.dumps(response_structure(response)))
 
-    def test_dropped_connections_are_resent_but_timeouts_are_not(self):
+    def test_dropped_connections_and_service_errors_are_resent_but_timeouts_are_not(self):
         ok = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "{}"}]}}], "cost_inr": "0.4"}
         session = Mock()
-        session.generate.side_effect = [ProxyCallError(category="connection"), ProxyCallError(502), ok]
+        session.generate.side_effect = [ProxyCallError(category="connection"), ProxyCallError(500), ok]
         job = PWJob(session, "retry-test")
         with patch("lecture_trimmer.processing.job_control.interruptible_wait") as wait:
             self.assertEqual(job.generate(model="m", request={}), ok)

@@ -284,6 +284,24 @@ def _quota_metadata(exc):
     return daily, zero, delay, daily_limit
 
 
+_THINKING_REJECTED = set()
+
+
+def _thinking_config(model, schema=None):
+    """Bound thinking: the lecture map's 45k-token input once overflowed the reply, and
+    unbounded thinking on the edit passes was most of a lecture's bill.
+
+    The edit passes need judgement about what is chatter inside teaching, so they get
+    a higher level than the map.
+    """
+    is_map = getattr(schema, "__name__", "") == "LessonMap"
+    level = config.GEMINI_THINKING_LEVEL if is_map else config.GEMINI_EDIT_THINKING_LEVEL
+    if not level or model in _THINKING_REJECTED:
+        return None
+    from google.genai import types
+    return types.ThinkingConfig(thinking_level=level)
+
+
 def _request(client, backend, prompt, system, schema):
     check_cancelled()
     if backend == "claude":
@@ -300,6 +318,7 @@ def _request(client, backend, prompt, system, schema):
     for model in [config.GEMINI_MODEL, *config.GEMINI_FALLBACK_MODELS]:
         for attempt in range(config.GEMINI_MAX_RETRIES + 1):
             check_cancelled()
+            thinking = _thinking_config(model, schema)
             try:
                 response = client.models.generate_content(model=model, contents=prompt,
                     config=types.GenerateContentConfig(system_instruction=system,
@@ -307,7 +326,8 @@ def _request(client, backend, prompt, system, schema):
                         # inspect a daily/zero quota. One retry policy owns delays.
                         http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1)),
                         response_mime_type="application/json", response_schema=schema,
-                        temperature=0.0, automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)))
+                        temperature=0.0, automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                        **({"thinking_config": thinking} if thinking else {})))
                 return response.parsed if isinstance(response.parsed, schema) else schema.model_validate_json(response.text)
             except Exception as exc:
                 last_error = exc
@@ -316,6 +336,11 @@ def _request(client, backend, prompt, system, schema):
                     code = int(code)
                 except (ValueError, TypeError):
                     pass
+                if code == 400 and thinking and model not in _THINKING_REJECTED:
+                    # An older model or proxy that does not accept the field: send once more without it.
+                    logger.warning("Gemini thinking level not accepted for %s; continuing without it", model)
+                    _THINKING_REJECTED.add(model)
+                    continue
                 retry_delay = None
                 if code == 429:
                     daily, zero, retry_delay, limit = _quota_metadata(exc)

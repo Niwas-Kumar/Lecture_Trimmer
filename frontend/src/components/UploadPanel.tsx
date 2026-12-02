@@ -33,6 +33,8 @@ export function UploadPanel({ videoTypes, onStarted }: { videoTypes: string[]; o
   const [items, setItems] = useState<Item[]>([]);
   const [options, setOptions] = useState<JobOptions>(DEFAULT_OPTIONS);
   const [allContext, setAllContext] = useState("");
+  const [sheet, setSheet] = useState("");
+  const [sheetNote, setSheetNote] = useState("");
   const [dragging, setDragging] = useState(false);
   const [estimate, setEstimate] = useState<{ inr: number; basis: string } | null>(null);
   const [starting, setStarting] = useState(false);
@@ -133,6 +135,57 @@ export function UploadPanel({ videoTypes, onStarted }: { videoTypes: string[]; o
     setChecking(false);
   }
 
+  async function addFromSheet(source = sheet) {
+    if (!source.trim()) return;
+    setChecking(true);
+    setSheetNote("");
+    setLinkError("");
+    try {
+      const found = await api.readSheet(source.trim());
+      // The one-shot covers every chapter in the sheet; other chapters' homework is left out.
+      const chapters = Array.from(new Set(found.lectures.map((l) => l.chapter).filter(Boolean)));
+      if (chapters.length) setOptions((o) => ({ ...o, course: chapters.join("; ") }));
+      const have = new Set(items.map((i) => i.link));
+      // One entry per video: a lecture already done or running is not downloaded again
+      // (use Run again on it). Failed or stopped ones are added and re-run their own entry.
+      const settled = new Set((await api.jobs().catch(() => []))
+        .filter((j) => ["complete", "queued", "waiting", "running"].includes(j.status)).map((j) => j.filename));
+      let added = 0, already = 0;
+      const failed: string[] = [];
+      for (const [n, lecture] of found.lectures.entries()) {
+        if (have.has(lecture.url)) continue;
+        let fileName = "";
+        try {
+          fileName = decodeURIComponent(new URL(lecture.url).pathname.split("/").pop() || "");
+        } catch {
+          // an unusual link is simply added; the server still keeps one entry per video
+        }
+        if (fileName && settled.has(fileName)) {
+          already += 1;
+          continue;
+        }
+        const subject = [allContext.trim(), lecture.chapter].filter(Boolean).join(" · ");
+        try {
+          const made = await api.addLink(lecture.url);
+          added += 1;
+          setItems((current) => [...current, {
+            key: `link-${made.upload_id}`, name: `${n + 1}. ${made.filename}`, size: made.size, link: lecture.url,
+            context: subject, state: "uploading", sent: 0, uploadId: made.upload_id, controller: new AbortController(),
+          }]);
+        } catch (e) {
+          failed.push(`${n + 1} (${e instanceof Error ? e.message : "could not be added"})`);
+        }
+      }
+      setSheetNote(`Found ${found.lectures.length} lectures in sheet order; added ${added}.` +
+        (already ? ` ${already} already done or running in your list were skipped (use Run again on them).` : "") +
+        (failed.length ? ` Not added: lecture ${failed.join(", ")}.` : "") + ` Order saved for joining: ${found.order_file}`);
+      if (!failed.length) setSheet("");
+    } catch (e) {
+      setSheetNote(e instanceof Error ? e.message : "The sheet could not be read.");
+    }
+    setChecking(false);
+  }
+
   function removeItem(item: Item) {
     item.controller.abort();
     if (item.uploadId) api.discardUpload(item.uploadId).catch(() => undefined);
@@ -215,6 +268,46 @@ export function UploadPanel({ videoTypes, onStarted }: { videoTypes: string[]; o
         />
         <button className="ghost" type="submit" disabled={!link.trim() || checking}>{checking ? "Checking…" : "Add link"}</button>
       </form>
+      <details className="advanced sheet-import">
+        <summary>Add many lectures from a Google Sheet</summary>
+        <p className="muted small">
+          Paste the sheet link (shared as "Anyone with the link"), or select the rows in Google Sheets with the
+          header row, press Ctrl+C and paste them here. For a private sheet, paste its link, click "Download it with
+          my Chrome login", then choose the downloaded .csv file. Lectures are added in sheet order and the chapter column
+          becomes each lecture's subject.
+        </p>
+        <textarea
+          value={sheet}
+          onChange={(e) => setSheet(e.target.value)}
+          rows={4}
+          spellCheck={false}
+          placeholder="https://docs.google.com/spreadsheets/d/…  or paste the copied rows"
+          aria-label="Google Sheet link or copied rows"
+        />
+        <div className="sheet-actions">
+          <button className="ghost" type="button" disabled={!sheet.trim() || checking} onClick={() => addFromSheet()}>
+            {checking ? "Reading…" : "Add all lectures"}
+          </button>
+          {sheetCsvUrl(sheet) && (
+            <a className="button ghost" href={sheetCsvUrl(sheet)} target="_blank" rel="noreferrer"
+               title="Private sheet: Chrome downloads it with your own Google login; then choose that file here">
+              Download it with my Chrome login
+            </a>
+          )}
+          <label className="button ghost">
+            Choose a downloaded sheet (.csv)
+            <input type="file" accept=".csv,.tsv,.txt,text/csv" hidden onChange={async (e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (!file) return;
+              const text = await file.text();
+              setSheet("");
+              await addFromSheet(text);
+            }} />
+          </label>
+        </div>
+        {sheetNote && <p className="small">{sheetNote}</p>}
+      </details>
       {linkError && <p className="error-text small">{linkError}</p>}
       {error && <p className="error-text">{error}</p>}
 
@@ -290,6 +383,9 @@ export function UploadPanel({ videoTypes, onStarted }: { videoTypes: string[]; o
                   Study essentials
                 </button>
               </div>
+              {options.outputs.includes("revision") && (
+                <p className="muted small">Revision one-shot always uses the strict revision edit: fewer questions, less filler.</p>
+              )}
             </fieldset>
             <details className="advanced">
               <summary>Advanced options</summary>
@@ -305,7 +401,6 @@ export function UploadPanel({ videoTypes, onStarted }: { videoTypes: string[]; o
                     <option value="fast">Fast cuts (keyframes)</option>
                   </select>
                 </label>
-                <label className="check"><input type="checkbox" checked={options.visual_review} onChange={(e) => setOptions({ ...options, visual_review: e.target.checked })} />Review uncertain sections using video frames</label>
                 <label className="check"><input type="checkbox" checked={options.dry_run} onChange={(e) => setOptions({ ...options, dry_run: e.target.checked })} />Analyse only — skip video export</label>
                 <label className="check"><input type="checkbox" checked={options.fresh} onChange={(e) => setOptions({ ...options, fresh: e.target.checked })} />Start fresh — repeat speech recognition and analysis</label>
               </div>
@@ -325,4 +420,12 @@ export function UploadPanel({ videoTypes, onStarted }: { videoTypes: string[]; o
       )}
     </section>
   );
+}
+
+/** CSV download address of a Google Sheets link (Chrome opens it with the person's own login). */
+function sheetCsvUrl(text: string): string {
+  const match = text.trim().match(/^https:\/\/docs\.google\.com\/spreadsheets\/d\/([\w-]{20,})/i);
+  if (!match) return "";
+  const gid = text.match(/[#&?]gid=(\d+)/);
+  return `https://docs.google.com/spreadsheets/d/${match[1]}/export?format=csv${gid ? `&gid=${gid[1]}` : ""}`;
 }

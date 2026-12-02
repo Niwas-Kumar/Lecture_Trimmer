@@ -57,9 +57,17 @@ class PWDomain:
         return email.rsplit("@", 1)[-1] == "pw.live"
 
 
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
+
+
 class DesktopAuthService(AuthService):
     secure_cookies = False  # Only this strictly loopback-bound desktop mode uses HTTP.
     desktop = True
+    # Sign-in asks for identity only. Google blocks an unverified app's sign-in outright when it
+    # asks for the restricted Drive scope (seen 2026-10-19), so updates cannot read a restricted
+    # Drive folder with the user's own account; drive_token() then stays empty.
+    scopes = "openid email"
+    offline = False
 
     def __init__(self, settings, *, clock=time.time, token_verifier=None, proxy_factory=PWSession):
         settings.validate()
@@ -72,7 +80,7 @@ class DesktopAuthService(AuthService):
 
     def _prune(self):
         super()._prune()
-        for key, (_, proxy, expiry) in list(self._desktop_sessions.items()):
+        for key, (_, proxy, expiry, _) in list(self._desktop_sessions.items()):
             if expiry <= self.clock():
                 proxy.close()
                 del self._desktop_sessions[key]
@@ -90,8 +98,31 @@ class DesktopAuthService(AuthService):
         cookie = secrets.token_urlsafe(48)
         with self._lock:
             self._prune()
-            self._desktop_sessions[cookie] = (identity, proxy, expiry)
+            self._desktop_sessions[cookie] = (identity, proxy, expiry, self._drive_grant(tokens))
         return cookie
+
+    def _drive_grant(self, tokens, refresh=""):
+        # Google lists the scopes the person actually granted; Drive may have been unticked.
+        granted = DRIVE_SCOPE in str(tokens.get("scope", DRIVE_SCOPE)).split()
+        return {"token": tokens.get("access_token", "") if granted else "",
+                "expires_at": self.clock() + float(tokens.get("expires_in", 0) or 0),
+                "refresh": tokens.get("refresh_token") or refresh}
+
+    def drive_token(self, cookie):
+        """The signed-in person's Google token for reading the update files, or "" without one."""
+        entry = self._session(cookie)
+        if not entry:
+            return ""
+        drive = entry[3]
+        if drive["token"] and self.clock() < drive["expires_at"] - 60:
+            return drive["token"]
+        if drive["refresh"]:
+            try:
+                drive.update(self._drive_grant(self.refresh_access_token(drive["refresh"]), refresh=drive["refresh"]))
+            except Exception:
+                return ""
+            return drive["token"]
+        return ""
 
     def _session(self, cookie):
         with self._lock:
@@ -102,7 +133,7 @@ class DesktopAuthService(AuthService):
         entry = self._session(cookie)
         if not entry:
             return None
-        identity, proxy, _ = entry
+        identity, proxy, _, _ = entry
         try:
             proxy.ensure_allowed()
         except PermissionError:

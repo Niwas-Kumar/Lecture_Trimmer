@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Job, Me } from "../api";
 import { JobCard } from "../components/JobCard";
+import { OneShotPanel } from "../components/OneShotPanel";
 import { UploadPanel } from "../components/UploadPanel";
 import { isActive } from "../format";
 
@@ -21,6 +22,8 @@ export function HomePage({ me, jobs, now, connected, open }: {
   return (
     <div className="page home">
       <UploadPanel videoTypes={me.video_types} onStarted={() => setView("active")} />
+
+      <OneShotPanel jobsKey={jobs.map((j) => `${j.id}:${j.status}`).join()} />
 
       <section className="card">
         <div className="card-head row-between">

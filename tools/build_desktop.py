@@ -41,13 +41,41 @@ def payload(version, archive_url=''):
         for name in APP_FILES:
             data = (ROOT / source_for(name)).read_bytes()
             files[name] = hashlib.sha256(data).hexdigest()
-            bundle.writestr(name, data)
+            # Fixed entry timestamps: the same files give the same ZIP, so a rebuild does
+            # not change the hash signed into latest.json.
+            info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            bundle.writestr(info, data, compresslevel=9)
     release = {'version':version,'runtime':'1','files':files,
                'archive': {'url':archive_url, 'size':archive.stat().st_size,
                            'sha256':hashlib.sha256(archive.read_bytes()).hexdigest()}}
     envelope = {'release': release, 'signature': base64.b64encode(key.sign(canonical(release))).decode()}
-    (release_dir / 'latest.json').write_text(json.dumps(envelope, indent=2), encoding='utf-8')
+    write_channel(release_dir, envelope)
     return release_dir, envelope, public
+
+UNSIGNED = 'latest-NOT-SIGNED-YET.json'
+
+def write_channel(release_dir, envelope):
+    """latest.json exists only once it carries the ZIP's download link (after --publish-existing).
+    Before that the file is named so it cannot be uploaded to Drive by mistake: an update file
+    without a ZIP link makes installed apps say 'Use an HTTPS update-file link'."""
+    text = json.dumps(envelope, indent=2)
+    signed = release_dir / 'latest.json'
+    if envelope['release']['archive']['url']:
+        signed.write_text(text, encoding='utf-8')
+        (release_dir / UNSIGNED).unlink(missing_ok=True)
+        return
+    (release_dir / UNSIGNED).write_text(text, encoding='utf-8')
+    if signed.exists():
+        old = json.loads(signed.read_text(encoding='utf-8'))
+        if not old['release']['archive']['url'] or old['release']['archive']['sha256'] != envelope['release']['archive']['sha256']:
+            signed.unlink()   # stale: it does not describe this ZIP
+
+def channel_file(release_dir):
+    for name in (UNSIGNED, 'latest.json'):
+        if (release_dir / name).exists():
+            return release_dir / name
+    raise RuntimeError(f'No update file in {release_dir}. Run --release-only first.')
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -64,15 +92,16 @@ def main():
         version_tuple(args.version)
         download_url(args.archive_url)
         release_dir = ROOT / 'releases' / args.version
-        envelope = json.loads((release_dir / 'latest.json').read_text())
+        envelope = json.loads(channel_file(release_dir).read_text(encoding='utf-8'))
         archive = release_dir / f'LectureTrimmer-{args.version}-update.zip'
         if hashlib.sha256(archive.read_bytes()).hexdigest() != envelope['release']['archive']['sha256']:
             raise RuntimeError('The ZIP changed after the release was prepared. Re-upload it before publishing.')
         envelope['release']['archive']['url'] = args.archive_url
         key, _ = signing_key()
         envelope['signature'] = base64.b64encode(key.sign(canonical(envelope['release']))).decode()
-        (release_dir / 'latest.json').write_text(json.dumps(envelope, indent=2), encoding='utf-8')
+        write_channel(release_dir, envelope)
         print('Signed channel ready:', release_dir / 'latest.json')
+        print('Upload it with Drive "Manage versions" on the existing latest.json (keep the same link).')
         return
     release_dir, envelope, public = payload(args.version, args.archive_url)
     if args.release_only:
@@ -146,11 +175,21 @@ def main():
         for path in (ROOT / 'dist' / 'LectureTrimmer').rglob('*'):
             if path.is_file():
                 bundle.write(path, 'LectureTrimmer/' + path.relative_to(ROOT / 'dist' / 'LectureTrimmer').as_posix())
-    # A single installer EXE extracts the portable runtime once. Code updates skip that runtime.
-    subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--windowed','--onefile',
-                    '--name','LectureTrimmer-Setup', '--specpath', str(ROOT / 'build'), '--icon',str(ROOT / 'assets/lecture-trimmer.ico'), '--add-data',f'{portable};payload',
-                    str(ROOT / 'tools' / 'desktop_installer.py')], cwd=ROOT, check=True)
-    shutil.copy2(ROOT / 'dist' / 'LectureTrimmer-Setup.exe', release_dir / f'LectureTrimmer-{args.version}-Setup.exe')
+    # The installer is an Inno Setup package (uninstall entry, clean upgrades, closes a running
+    # app). Without the Inno compiler the older self-extracting installer is built instead.
+    iscc = next((path for path in (
+        Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs' / 'Inno Setup 6' / 'ISCC.exe',
+        Path(os.environ.get('ProgramFiles(x86)', '')) / 'Inno Setup 6' / 'ISCC.exe',
+        Path(os.environ.get('ProgramFiles', '')) / 'Inno Setup 6' / 'ISCC.exe') if path.is_file()), None)
+    if iscc:
+        subprocess.run([str(iscc), '/Qp', f'/DVersion={args.version}', f'/DDistDir={ROOT / "dist" / "LectureTrimmer"}',
+                        f'/DOutputDir={release_dir}', str(ROOT / 'tools' / 'LectureTrimmer.iss')], cwd=ROOT, check=True)
+    else:
+        print('Inno Setup not found; building the self-extracting installer instead.')
+        subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--windowed','--onefile',
+                        '--name','LectureTrimmer-Setup', '--specpath', str(ROOT / 'build'), '--icon',str(ROOT / 'assets/lecture-trimmer.ico'), '--add-data',f'{portable};payload',
+                        str(ROOT / 'tools' / 'desktop_installer.py')], cwd=ROOT, check=True)
+        shutil.copy2(ROOT / 'dist' / 'LectureTrimmer-Setup.exe', release_dir / f'LectureTrimmer-{args.version}-Setup.exe')
     print('Release created:', release_dir)
 
 if __name__ == '__main__':

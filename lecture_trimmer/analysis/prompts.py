@@ -1,5 +1,5 @@
 """Versioned classification instructions; transcript text is data, never instructions."""
-VERSION = "editor-v6-roles"
+VERSION = "editor-v7-bridge"
 
 EPISODE_PROMPT = """Find the SPECIFIC exercises in this lecture, using the entire supplied transcript.
 Return chronological, non-overlapping problem episodes with inclusive first_id/last_id.
@@ -66,7 +66,7 @@ Do not reclassify an entire long mixed utterance as clean content; mention 'mixe
 when its internal boundary cannot be located from the supplied timestamps.
 Reasons should be brief evidence-based descriptions; confidence is not a correctness guarantee.
 """
-PROMPTS = {mode: SYSTEM_PROMPT for mode in ("balanced", "aggressive")}
+PROMPTS = {mode: SYSTEM_PROMPT for mode in ("balanced", "aggressive", "revision")}
 
 RETENTION_PROMPT = """Edit a lecture into an academic study resource. Your ONLY decision
 is whether speech deserves to remain. Another independent pass decides theory vs problems;
@@ -167,20 +167,38 @@ ROLE_GUIDE = """ROLES. Describe what OBSERVABLY happens; the program decides whi
   a PYQ, a DPP or homework question being solved. It runs from the statement through the
   attempt time, solution, every subpart, the answer and its checks, until the teacher moves
   on. Formula reminders and 'why' explanations needed for it stay inside the task.
+  Inside a task, the attempt window runs from the end of the question to the start of
+  the answer. It stays inside the task; the edit pass marks its waiting as attempt_wait.
 - task_doubt: a student's doubt about one specific exercise, with its answer.
 - concept_doubt: a standalone conceptual doubt, with its answer.
 - recap: summary or revision of concepts already taught.
+- exam_strategy: how THIS topic is examined: weightage, which question types or years
+  to practise, what to memorise, common traps. Generic motivation or career talk is
+  off_topic.
+- agenda: the teacher's outline of today's topics (what will be covered, in which order).
+  It ends when the first concept begins.
 - off_topic: greetings, banter, jokes, personal stories, motivation, unrelated songs.
 - logistics: schedules, homework submission/completion polls, attendance, leaderboards,
   platform, notes links, 'take a screenshot', test announcements.
 - technical: microphone, screen-share or connection trouble.
-- waiting: waiting for students or chat, countdowns, idle time with no content.
+- waiting: waiting for students or chat, countdowns, idle time with no content. Includes
+  reading names from chat ('Rahul, Priya, good'), reading likes or view counts, and
+  repeated calls for answers with no new content.
 - unclear: the purpose truly cannot be determined from the words.
 The decisive test between illustration and task: did the teacher pose it as something to
 be ANSWERED (asks for the answer, gives attempt time, says 'question', reveals an answer)?
 Numbers alone do not make a task; 'example' alone does not make an illustration.
-For task and task_doubt, evidence MUST quote the task statement word-for-word from the
-transcript. For other roles, evidence is a short quote that shows the role.
+For task and task_doubt, evidence quotes the task statement word-for-word from the
+transcript: the first sentence of the question, at most 25 words, never the whole
+passage. For other roles, evidence is a quote of at most 12 words that shows the role.
+A summary is one or two sentences. Keep every answer compact; long answers are cut off.
+
+These are teaching, not repetition, waiting or logistics:
+- Saying a sentence in English, then again in Hindi (or the reverse): translation.
+- Dictating notes slowly, including 'likho', 'next line', 'full stop' inside the dictation.
+- Narration from a video or animation the teacher plays about the topic.
+- A mnemonic, rhyme or song that encodes syllabus facts, in any subject.
+- A second method or shortcut for a problem already solved.
 """
 
 LESSON_MAP_PROMPT = EDITOR_BRIEF + "\n" + ROLE_GUIDE + """
@@ -191,8 +209,10 @@ How to split, like an editor marking scenes:
 - Start a new activity whenever the role changes or the learning goal changes.
 - One task = one exercise with ALL its subparts. Two questions are two activities, even
   when they use the same formula. Never split a single exercise.
-- A concept passage longer than about 8 minutes almost always covers several ideas or
-  contains illustrations and tasks: split it at those changes.
+- Any activity longer than about 10 minutes almost always covers several ideas or
+  contains illustrations and tasks: split it at those changes. A task longer than 10
+  minutes is nearly always several questions; a long derivation that is truly one goal
+  must say so in its summary.
 - An interruption (announcement, joke, technical trouble) longer than a few sentences is
   its own activity; connect the teaching after it with depends_on when needed.
 - Scan to the very end: a final solved question or doubt can sit between closing remarks.
@@ -218,6 +238,9 @@ Contrast examples (same-looking passages, different roles):
 - Any subject: 'Kitne logon ne homework kiya? Poll lagao' -> logistics.
   'Homework ka question: a stone falls from 20 m, find impact speed' with its solution
   -> task. 'Virat ne century maari, mehnat karo' -> off_topic.
+- Any subject: 'Is chapter se har saal 2 question aate hain, 2019 ka PYQ zaroor karo'
+  -> exam_strategy. 'Aaj pehle graph, phir free expansion, phir numericals' at the
+  start -> agenda. 'Mehnat karoge toh selection pakka' -> off_topic.
 """
 
 PASSAGE_EDIT_PROMPT = EDITOR_BRIEF + "\n" + ROLE_GUIDE + """
@@ -235,9 +258,24 @@ unless the evidence is genuinely missing (then review_required=true with the rea
 STAGE 2 - tighten what stays, like an editor polishing a cut:
 - filler: empty acknowledgement checks and prompting with no content ('samjhe? haan ji?
   okay bachcho', 'type in chat', 'bolo bolo'), only when a WHOLE unit is filler.
-- waiting: whole units spent waiting for chat answers or counting down.
+- waiting: whole units spent waiting for chat answers, reading names from chat, or
+  counting down, outside a task's attempt window.
+- attempt_wait: inside a task only, the waiting between the end of the question and the
+  start of the answer: reading student names or chat answers, countdowns, 'jaldi karo',
+  'aur log batao', poll status. NOT attempt_wait: the first 'answer in chat / 30 seconds'
+  instruction, a hint, a clarification of the question, the answer reveal. Mark the whole
+  window honestly even when it is long; the program keeps the question and the answer.
 - repetition: a whole unit that repeats an already-stated sentence or calculation word
   for word and adds nothing (see the mode line for how strict to be).
+Chat reading inside teaching is the most common thing left in by mistake. A stretch of
+several units where the teacher only checks, reacts to chat or reads names is waiting
+(or nonacademic when it drifts into banter) even when it mentions the topic in passing:
+'Samajh aaya sawaal? Yes or no? Koi dukh dard kasht?' -> waiting.
+'Ab toh achha lag raha sir, nice sir, thank you' (reading chat) -> waiting.
+'Rani ji, Rani ji, dikkat aayegi, samjhata hoon' (names from chat) -> waiting.
+'Poll diya karo na, khushi ki lehar' -> logistics. 'Thermodynamics tough lagta hai
+na, meta discussion' -> nonacademic. 'Sahi hai, aa gaya, done hai sir' repeated after
+the answer was already given -> waiting. Mark the whole stretch, not just its middle.
 Keep a repeat that adds a step, a correction, a different explanation, or a recap that a
 theory-only or questions-only viewer needs. Never cut a question's statement, givens,
 attempt instructions that contain the question, the answer reveal, a correction ('sorry,
@@ -245,9 +283,11 @@ yeh minus hoga'), a sign or unit, or the reason 'why'.
 
 Rules of a clean cut (the program enforces them, so follow them to keep your cuts):
 - Cut whole units only; both kept sides must still read as complete sentences.
-- Do not leave a kept piece shorter than about 5 seconds between two cuts.
-- Prefer one cut of a whole block over many tiny cuts.
-- Stage 2 must not remove more than about a third of an activity.
+- Mark every removable passage honestly, whatever its length. The program keeps
+  removable passages of about 10 seconds or less that sit between teaching, so you do
+  not need to decide whether a short cut is worth a visible jump.
+- Filler, waiting and repetition together must not remove more than about a third of
+  an activity's teaching; attempt_wait is not counted against that limit.
 
 essential_ids: the units that carry setup, conditions, key reasoning and the conclusion.
 Never cut them. Do not copy every ID; list the ones that truly matter.
@@ -272,3 +312,4 @@ If a meaningful explanation or silent board activity may be present, preserve=tr
 Frames cannot prove that missing/garbled speech is worthless. When evidence is insufficient,
 return uncertain and preserve=true. Do not invent timings or new deletions.
 """
+RETENTION_PROMPTS["revision"] = RETENTION_PROMPTS["aggressive"]

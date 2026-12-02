@@ -19,14 +19,16 @@ from starlette.concurrency import run_in_threadpool
 
 import lecture_trimmer.config as config
 from lecture_trimmer.server import links
+from lecture_trimmer.server.jobs import FINISHED
 
 logger = logging.getLogger("trimmer")
 VIDEO_TYPES = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
 MAX_UPLOAD_BYTES = 20 * 1024**3
 MAX_CHUNK_BYTES = 64 * 1024**2
-MEDIA_KINDS = {"questions", "theory", "combined", "source"}
+MEDIA_KINDS = {"questions", "theory", "combined", "revision", "source"}
 JOB_FILES = {"transcript.txt", "transcript.srt", "transcript.json", "analysis.json", "review.html"}
-OUTPUT_KINDS = ("questions", "theory", "combined")
+OUTPUT_KINDS = ("questions", "theory", "combined", "revision")
+DEFAULT_KINDS = ("questions", "theory", "combined")
 
 
 def _safe_name(name):
@@ -225,6 +227,23 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
                          name=f"link-{upload_id[:8]}").start()
         return {"upload_id": upload_id, "filename": meta["filename"], "size": size}
 
+    @router.post("/links/sheet")
+    async def read_sheet(request: Request):
+        """Lectures, in order, from a sheet link or rows copied from a sheet. Nothing is downloaded here."""
+        from lecture_trimmer.server import sheet_import
+        same_origin(request)
+        await run_in_threadpool(user, request)
+        body = await request.json()
+        source = str(body.get("source") or "")[:500_000]
+        try:
+            text = (await run_in_threadpool(sheet_import.fetch_sheet, source.strip())
+                    if sheet_import.SHEET.match(source.strip()) else source)
+            lectures = sheet_import.parse_rows(text)
+            order = sheet_import.save_order(lectures, config.DATA_ROOT / "revision_orders", str(body.get("name") or ""))
+        except sheet_import.SheetError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {"lectures": lectures, "order_file": str(order)}
+
     def fetch_link(owner, upload_id, download):
         from lecture_trimmer.media.audio import probe_duration
         error = None
@@ -271,7 +290,7 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
         owner = await run_in_threadpool(user, request)
         body = await request.json()
         options = body.get("options") or {}
-        outputs = [k for k in options.get("outputs") or OUTPUT_KINDS if k in OUTPUT_KINDS]
+        outputs = [k for k in options.get("outputs") or DEFAULT_KINDS if k in OUTPUT_KINDS]
         if not outputs:
             raise HTTPException(400, "Choose at least one video to create.")
         clean = {"outputs": outputs,
@@ -279,7 +298,8 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
                  "cut_style": options.get("cut_style") if options.get("cut_style") in {"smooth", "fast"} else "smooth",
                  "language": str(options.get("language") or "")[:40],
                  "visual_review": bool(options.get("visual_review")), "fresh": bool(options.get("fresh")),
-                 "dry_run": bool(options.get("dry_run"))}
+                 "dry_run": bool(options.get("dry_run")),
+                 "course": str(options.get("course") or "")[:300]}
         items = body.get("lectures") or []
         if not items or len(items) > 50:
             raise HTTPException(400, "Add between 1 and 50 lectures.")
@@ -290,9 +310,15 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
             if not meta["complete"]:
                 raise HTTPException(409, f"{meta['filename']} has not finished uploading.")
             path = uploads.final_path(item["upload_id"], meta)
-            job = scheduler.submit(owner, path, meta["filename"],
-                                   {**clean, "context": str(item.get("context") or body.get("context") or "")[:200]},
-                                   batch=batch)
+            job_options = {**clean, "context": str(item.get("context") or body.get("context") or "")[:200]}
+            # One job per video: a video added again runs its existing job again.
+            existing = scheduler.same_video(owner, meta["filename"], meta["size"], meta.get("duration"))
+            if existing:
+                job = scheduler.rerun(existing, path, job_options, meta["size"], batch=batch)
+                if job.input_path != str(path):
+                    shutil.rmtree(uploads.root / item["upload_id"], ignore_errors=True)
+            else:
+                job = scheduler.submit(owner, path, meta["filename"], job_options, batch=batch, size=meta["size"])
             created.append(job.public())
         return {"batch": batch, "jobs": created}
 
@@ -316,6 +342,27 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
             raise HTTPException(409, "Only a finished lecture whose source is still saved can be retried.")
         return job.public()
 
+    @router.post("/jobs/{job_id}/choices")
+    async def remake_job(job_id: str, request: Request):
+        """Make the videos again with the owner's section choices; no AI request."""
+        same_origin(request)
+        owner = await run_in_threadpool(user, request)
+        job = owned_job(owner, job_id)
+        if job.status not in FINISHED:
+            raise HTTPException(409, "Wait until this lecture has finished.")
+        report = report_of(job)
+        if report.get("analysis_only") or not report.get("activities") or not report.get("outputs"):
+            raise HTTPException(409, "This lecture has no section decisions to change. Retry it first.")
+        from lecture_trimmer.processing.choices import clean_choices
+        try:
+            choices = clean_choices(report, (await request.json()).get("choices"))
+        except (ValueError, AttributeError) as exc:
+            raise HTTPException(400, str(exc) if isinstance(exc, ValueError) else "Invalid choices") from None
+        job = scheduler.remake(owner, job_id, choices)
+        if not job:
+            raise HTTPException(409, "The original lecture video is no longer saved, so new videos cannot be made.")
+        return job.public()
+
     @router.delete("/jobs/{job_id}")
     def remove_job(job_id: str, request: Request):
         same_origin(request)
@@ -336,6 +383,8 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
                 "removed": filtering.get("removed_seconds_by_reason", {}),
                 "dead_air": filtering.get("dead_air_shortened_seconds", {}),
                 "timings": report.get("timings", {}), "ai_usage": report.get("ai_usage"),
+                "choices": report.get("user_choices") or {"sections": {}, "restored_cuts": []},
+                "editable": bool(sections) and not report.get("analysis_only") and bool(report.get("outputs")),
                 "files": sorted(name for name in JOB_FILES if (Path(job.report_path).parent / name).is_file())}
 
     def media_path(job, kind):
@@ -381,16 +430,146 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
     @router.get("/estimate")
     def estimate(seconds: float, request: Request):
         owner = user(request)
-        rates = []
+        rates, speech_rates = [], []
         for job in scheduler.list(owner):
             try:
                 if job.cost_inr and job.duration and job.status == "complete":
-                    rates.append(float(job.cost_inr) / (job.duration / 3600))
+                    hours = job.duration / 3600
+                    speech = float(job.speech_cost_inr or 0)
+                    rates.append((float(job.cost_inr) - speech) / hours)
+                    if speech:
+                        speech_rates.append(speech / hours)
             except ValueError:
                 continue
         rate = statistics.median(rates) if rates else 25.0
+        if config.SPEECH_ENGINE == "pw-transcribe":
+            # Measured on PW: about ₹31 per audio hour, ~10% of it silence that is not sent.
+            rate += statistics.median(speech_rates) if speech_rates else 28.0
         return {"inr": round(rate * max(seconds, 0) / 3600, 1), "inr_per_hour": round(rate, 1),
                 "basis": f"your last {len(rates)} lecture(s)" if rates else "a typical lecture"}
+
+    # ---- revision one-shot: join finished revision videos -------------------
+    orders_dir = config.DATA_ROOT / "revision_orders"
+    joins = {}                                       # owner -> join state
+    join_lock = threading.Lock()
+
+    def ready_revisions(owner):
+        """Link file name -> newest finished revision video of this person."""
+        found = {}
+        for job in scheduler.list(owner):
+            item = (job.outputs or {}).get("revision") or {}
+            path = Path(item.get("path") or "")
+            if item.get("status") != "ready" or not path.is_file():
+                continue
+            when = job.finished or 0
+            if job.filename not in found or found[job.filename][0] < when:
+                found[job.filename] = (when, path)
+        return {name: path for name, (_when, path) in found.items()}
+
+    def order_path(name):
+        path = orders_dir / Path(str(name or "")).name
+        if path.suffix != ".json" or not path.is_file():
+            raise HTTPException(404, "That lecture list was not found. Add the lectures from the sheet again.")
+        return path
+
+    def joined_path(plan):
+        from lecture_trimmer.processing import oneshot
+        return config.OUTPUT_DIR / "one-shots" / f"{oneshot.safe_title(str(plan.get('title') or 'Revision one-shot'))}.mp4"
+
+    @router.get("/oneshot")
+    def oneshot_status(request: Request):
+        from lecture_trimmer.processing import oneshot
+        owner = user(request)
+        ready = ready_revisions(owner)
+        mine = {j.filename for j in scheduler.list(owner)}
+        orders, seen = [], set()
+        files = sorted(orders_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True) if orders_dir.is_dir() else []
+        for path in files[:10]:
+            try:
+                plan = oneshot.read_order(path)
+            except oneshot.JoinError:
+                continue
+            urls = tuple(str(l.get("url") or "") for l in plan["lectures"])
+            if urls in seen:
+                continue  # the same lectures imported again: the newest list is shown
+            seen.add(urls)
+            parts, missing = oneshot.plan_parts(plan, ready)
+            if not parts and not any(oneshot.link_name(str(l.get("url") or "")) in mine for l in plan["lectures"]):
+                continue  # none of these lectures were added by this person
+            joined = joined_path(plan)
+            orders.append({"id": path.name, "title": plan.get("title") or path.stem, "total": len(plan["lectures"]),
+                           "ready": len(parts), "missing": missing[:60], "saved": path.stat().st_mtime,
+                           "joined": {"size": joined.stat().st_size, "time": joined.stat().st_mtime,
+                                      "file": joined.name} if joined.is_file() else None})
+        with join_lock:
+            state = dict(joins.get(owner) or {})
+        state.pop("cancel", None)
+        return {"orders": orders, "join": state or None}
+
+    @router.post("/oneshot/join")
+    async def oneshot_join(request: Request):
+        from lecture_trimmer.processing import oneshot
+        same_origin(request)
+        owner = await run_in_threadpool(user, request)
+        body = await request.json()
+        path = order_path(body.get("order"))
+        plan = oneshot.read_order(path)
+        parts, missing = oneshot.plan_parts(plan, ready_revisions(owner))
+        if missing and not body.get("allow_missing"):
+            raise HTTPException(409, f"{len(missing)} of {len(plan['lectures'])} lectures have no finished "
+                                     "revision video yet.")
+        if not parts:
+            raise HTTPException(409, "None of these lectures has a finished revision video yet.")
+        title = str(plan.get("title") or "Revision one-shot")
+        out = joined_path(plan)
+        cancel = threading.Event()
+        with join_lock:
+            if (joins.get(owner) or {}).get("status") == "running":
+                raise HTTPException(409, "A one-shot is already being joined.")
+            joins[owner] = {"status": "running", "order": path.name, "title": title, "fraction": 0.0,
+                            "parts": len(parts), "skipped": len(missing), "message": "Joining…", "cancel": cancel}
+
+        def progress(fraction):
+            with join_lock:
+                joins[owner]["fraction"] = round(fraction, 3)
+
+        def run():
+            try:
+                result = oneshot.join(parts, out, title, progress, cancel)
+                update = {"status": "ready", "fraction": 1.0, "path": result["path"],
+                          "duration": result["duration"], "chapters": result["chapters"],
+                          "message": f"Joined {len(parts)} lectures into one video ({oneshot.clock(result['duration'])})."}
+            except oneshot.JoinError as exc:
+                update = {"status": "failed", "message": str(exc)}
+            except Exception as exc:
+                from lecture_trimmer.runtime.diagnostics import record_error
+                reference = record_error(exc, stage="join", owner=owner)
+                update = {"status": "failed", "message": f"The videos could not be joined. Reference: {reference}."}
+            with join_lock:
+                joins[owner].update(update)
+
+        threading.Thread(target=run, daemon=True, name="join-oneshot").start()
+        return {"ok": True}
+
+    @router.post("/oneshot/cancel")
+    def oneshot_cancel(request: Request):
+        same_origin(request)
+        owner = user(request)
+        with join_lock:
+            state = joins.get(owner) or {}
+            if state.get("status") == "running":
+                state["cancel"].set()
+        return {"ok": True}
+
+    @router.get("/oneshot/video")
+    def oneshot_video(order: str, request: Request, download: bool = False):
+        from lecture_trimmer.processing import oneshot
+        user(request)
+        path = joined_path(oneshot.read_order(order_path(order)))
+        if not path.is_file():
+            raise HTTPException(404, "The joined video is not ready.")
+        return FileResponse(path, media_type="video/mp4", filename=path.name,
+                            content_disposition_type="attachment" if download else "inline")
 
     # ---- desktop updates and support ---------------------------------------
     @router.get("/update")
@@ -401,23 +580,19 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
             pending = json.loads((config.DATA_ROOT / "pending-update.json").read_text(encoding="utf-8")).get("version")
         except (OSError, ValueError, AttributeError):
             pending = None
-        try:
-            saved = json.loads((config.DATA_ROOT / "update-settings.json").read_text(encoding="utf-8"))
-            link_saved = bool(saved.get("manifest_url"))
-        except (OSError, ValueError, AttributeError):
-            link_saved = False
-        return {"installed": FROZEN, "version": VERSION, "pending": pending, "link_saved": link_saved}
+        return {"installed": FROZEN, "version": VERSION, "pending": pending}
 
     @router.post("/update/check")
     async def update_check(request: Request):
         same_origin(request)
         owner = await run_in_threadpool(user, request)
-        body = await request.json()
         if scheduler.busy():
             return {"message": "Finish or stop the lectures in progress before updating."}
         from desktop_runtime.desktop_update import UpdateError, check_and_stage
+        # Downloads run as the signed-in person, so the owner's Drive sharing decides access.
+        token = await run_in_threadpool(getattr(resolve_user, "drive_token", lambda _request: ""), request)
         try:
-            message = await run_in_threadpool(check_and_stage, str(body.get("link") or "")[:2000])
+            message = await run_in_threadpool(check_and_stage, token)
         except UpdateError as exc:
             message = str(exc)
         except Exception as exc:
@@ -441,7 +616,7 @@ def create_api(scheduler, *, resolve_user, base_url=None, mode="local", speech="
         same_origin(request)
         owner = await run_in_threadpool(user, request)
         from lecture_trimmer.runtime.diagnostics import export_support
-        path = await run_in_threadpool(export_support, owner)
+        path = await run_in_threadpool(export_support, owner, scheduler.summary(owner))
         return FileResponse(path, media_type="application/zip", filename=path.name,
                             headers={"Cache-Control": "no-store"})
 
@@ -482,6 +657,12 @@ def signed_in_resolver(auth):
             return None
         factory = (lambda: auth.job_session(cookie)) if getattr(auth, "desktop", False) else None
         return identity.owner_id, factory
+
+    def drive_token(request):
+        if not getattr(auth, "desktop", False):
+            return ""
+        return auth.drive_token(request.cookies.get(auth.cookie_name))
+    resolve.drive_token = drive_token
     return resolve
 
 
