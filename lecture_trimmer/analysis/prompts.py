@@ -66,7 +66,7 @@ Do not reclassify an entire long mixed utterance as clean content; mention 'mixe
 when its internal boundary cannot be located from the supplied timestamps.
 Reasons should be brief evidence-based descriptions; confidence is not a correctness guarantee.
 """
-PROMPTS = {mode: SYSTEM_PROMPT for mode in ("balanced", "aggressive")}
+PROMPTS = {mode: SYSTEM_PROMPT for mode in ("balanced", "aggressive", "revision")}
 
 RETENTION_PROMPT = """Edit a lecture into an academic study resource. Your ONLY decision
 is whether speech deserves to remain. Another independent pass decides theory vs problems;
@@ -312,3 +312,4 @@ If a meaningful explanation or silent board activity may be present, preserve=tr
 Frames cannot prove that missing/garbled speech is worthless. When evidence is insufficient,
 return uncertain and preserve=true. Do not invent timings or new deletions.
 """
+RETENTION_PROMPTS["revision"] = RETENTION_PROMPTS["aggressive"]

@@ -272,3 +272,13 @@ button.job-title { display: block; text-align: left; padding: 4px 0; overflow: h
 .help-panel p { margin: 0; }
 .help-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .help-message { padding: 8px 10px; border-radius: 8px; background: var(--surface-2); }
+
+.sheet-import { margin-top: 10px; }
+.sheet-import textarea { width: 100%; box-sizing: border-box; margin: 6px 0; font: inherit; font-size: 13px; padding: 8px; border-radius: 8px; border: 1px solid var(--border, #ccc); background: var(--input-bg, transparent); color: inherit; resize: vertical; }
+
+/* Revision one-shot join panel */
+.oneshot-order { border-top: 1px solid var(--border, rgba(127,127,127,.25)); padding: 12px 0; display: grid; gap: 6px; }
+.oneshot-order:first-of-type { border-top: 0; padding-top: 0; }
+.oneshot-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.oneshot-chapters { margin: 6px 0 0; padding-left: 20px; display: grid; gap: 2px; max-height: 260px; overflow: auto; }
+.sheet-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }

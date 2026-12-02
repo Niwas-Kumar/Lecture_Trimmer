@@ -31,6 +31,7 @@ export const OUTPUT_TITLES: Record<OutputKind, string> = {
   questions: "Question solving",
   theory: "Theory",
   combined: "Theory + questions",
+  revision: "Revision one-shot",
 };
 
 export const STATUS_TEXT: Record<Job["status"], string> = {

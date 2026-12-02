@@ -53,6 +53,13 @@ def redacted(url: str) -> str:
     return f"{parts.scheme}://{parts.hostname or ''}{parts.path}"
 
 
+# VPNs, secure-DNS filters and proxies answer public names with addresses from these
+# ranges and forward the traffic to the real site. They are never this computer
+# or a home/office network, which stay blocked.
+PROXY_NETWORKS = (ipaddress.ip_network("100.64.0.0/10"),   # shared address space (CGNAT, VPN DNS)
+                  ipaddress.ip_network("198.18.0.0/15"))   # proxy "fake IP" DNS
+
+
 def check_public(url: str) -> None:
     parts = urlsplit(url)
     if parts.scheme not in {"https", "http"} or not parts.hostname:
@@ -65,7 +72,8 @@ def check_public(url: str) -> None:
     except (socket.gaierror, ValueError):
         raise LinkError("That web address could not be found. Check the link.") from None
     for address in addresses:
-        if not ipaddress.ip_address(address.split("%")[0]).is_global:
+        ip = ipaddress.ip_address(address.split("%")[0])
+        if not ip.is_global and not any(ip in net for net in PROXY_NETWORKS):
             raise LinkError("Links to this computer or a private network are not allowed.")
 
 

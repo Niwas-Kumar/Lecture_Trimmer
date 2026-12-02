@@ -55,6 +55,7 @@ class Job:
     error: str | None = None
     error_reference: str | None = None
     batch: str | None = None
+    source_size: int | None = None  # with filename, identifies the video: one job per video
 
     def public(self):
         """What the owner's browser may see: no server paths."""
@@ -109,6 +110,7 @@ class Scheduler:
         self.session_factories = {}
         self._last_saved = {}
         self.jobs = store.load_all()
+        self._merge_duplicates()
         for job in self.jobs.values():
             if job.status in ACTIVE:
                 # Interrupted by an app restart: resume when its owner can be served.
@@ -142,10 +144,124 @@ class Scheduler:
                 self.changed.wait(timeout)
             return self.version
 
+    # ---- one job per video ----------------------------------------------
+    @staticmethod
+    def _size(job):
+        if job.source_size:
+            return job.source_size
+        try:
+            return Path(job.input_path).stat().st_size
+        except OSError:
+            return None
+
+    @staticmethod
+    def _ready(job):
+        return sum(1 for o in (job.outputs or {}).values()
+                   if o.get("status") == "ready" and Path(o.get("path") or "").is_file())
+
+    def _matches(self, job, filename, size, duration):
+        """Same file name, and the same size or (when a size is unknown) the same length.
+
+        The saved source is often gone (freed after a run, or removed when the disk was
+        full), so the size alone missed most doubles on the office PC (18 Nov 2026).
+        """
+        if job.filename != filename:
+            return False
+        known = self._size(job)
+        if known and size:
+            return known == size
+        if job.duration and duration:
+            return abs(job.duration - duration) < 1.0
+        return False
+
+    def same_video(self, owner, filename, size, duration=None):
+        """The owner's existing job for this video, if any."""
+        with self.lock:
+            for job in sorted(self.jobs.values(), key=lambda j: (self._ready(j), j.created), reverse=True):
+                if job.owner == owner and self._matches(job, filename, size, duration):
+                    return job
+        return None
+
+    def _merge_duplicates(self):
+        """Lists from before 1.2.8 can hold one video twice (added again after a failure).
+
+        Keep one entry per video: the complete run with the most ready videos, newest
+        first — the same run the one-shot join uses. An entry with no videos and no saved
+        source left (nothing to show or retry) joins the kept entry of the same file name.
+        Only list entries are removed; their saved videos stay on disk.
+        """
+        def rank(j):
+            return (j.status == "complete", self._ready(j), j.finished or j.created)
+        # Ghosts: an earlier run of a retried lecture, listed again at start-up under the
+        # name of the lecture's saved copy. The real entry (link name, used by the join)
+        # stays; the ghost's old videos go only if the real entry has videos of its own.
+        by_source = {}
+        for job in self.jobs.values():
+            if job.input_path:
+                by_source.setdefault((job.owner, Path(job.input_path).name), []).append(job)
+        for ghost in list(self.jobs.values()):
+            real = next((j for j in by_source.get((ghost.owner, ghost.filename), [])
+                         if j is not ghost and j.filename != ghost.filename and j.id in self.jobs), None)
+            if real is None or ghost.status in ACTIVE:
+                continue
+            if real.status == "complete" and self._ready(real) and ghost.report_path:
+                self._drop_earlier_run(real, Path(ghost.report_path).parent)
+            del self.jobs[ghost.id]
+            self.store.delete(ghost.id)
+            logger.info("An earlier run of %s was listed separately; merged", real.filename)
+        names = {}
+        for job in self.jobs.values():
+            names.setdefault((job.owner, job.filename), []).append(job)
+        for (_owner, filename), group in names.items():
+            if len(group) < 2 or any(j.status in ACTIVE for j in group):
+                continue
+            kept = []  # one representative per distinct video, best first
+            for job in sorted(group, key=rank, reverse=True):
+                size = self._size(job)
+                home = next((k for k in kept if self._matches(k, filename, size, job.duration)), None)
+                if home is None and kept and not self._ready(job) and size is None:
+                    home = kept[0]
+                if home is None:
+                    kept.append(job)
+                    continue
+                home.source_size = home.source_size or self._size(home) or size
+                del self.jobs[job.id]
+                self.store.delete(job.id)
+                logger.info("%s was listed more than once; kept one entry", filename)
+            for job in kept:
+                self.store.save(job)
+
+    def summary(self, owner):
+        """For support reports: the list's shape without file names."""
+        import hashlib
+        with self.lock:
+            short = lambda text: hashlib.sha256(text.encode()).hexdigest()[:8]
+            return [{"name": short(j.filename), "source": short(Path(j.input_path).name) if j.input_path else "",
+                     "status": j.status,
+                     "size_known": bool(self._size(j)), "duration": round(j.duration or 0),
+                     "ready": self._ready(j), "outputs": {k: v.get("status") for k, v in (j.outputs or {}).items()},
+                     "created": round(j.created), "finished": round(j.finished or 0)}
+                    for j in self.jobs.values() if j.owner == owner]
+
+    def rerun(self, job, input_path, options, size, batch=None):
+        """Run an existing video's job again (it was added again) instead of listing it twice."""
+        with self.lock:
+            if job.status in ACTIVE:
+                return job
+            if not Path(job.input_path).is_file():
+                job.input_path = str(input_path)
+            job.options, job.batch, job.source_size = dict(options), batch, size
+            job.status, job.stage, job.fraction, job.message = "queued", "", 0.0, "Waiting in the queue"
+            job.error = job.error_reference = None
+            job.finished = None
+            self._touch(job, force=True)
+        self._start(job)
+        return job
+
     # ---- commands -------------------------------------------------------
-    def submit(self, owner, input_path, filename, options, batch=None):
+    def submit(self, owner, input_path, filename, options, batch=None, size=None):
         job = Job(id=uuid.uuid4().hex, owner=owner, filename=filename, input_path=str(input_path),
-                  options=dict(options), batch=batch)
+                  options=dict(options), batch=batch, source_size=size)
         with self.lock:
             self.jobs[job.id] = job
             self._touch(job, force=True)
@@ -245,6 +361,7 @@ class Scheduler:
             gate.release()
 
     def _run(self, job, event, edit=False):
+        earlier = Path(job.report_path).parent if job.report_path and not edit else None
         try:
             with cancellation_scope(event):
                 with self.lock:
@@ -278,6 +395,7 @@ class Scheduler:
                         result = self.runner(
                             Path(job.input_path), outputs=options.get("outputs"), mode=options.get("mode", "balanced"),
                             context=options.get("context", ""), language=options.get("language") or None,
+                            course=options.get("course", ""),
                             cut_style=options.get("cut_style", "smooth"), fresh=bool(options.get("fresh")),
                             dry_run=bool(options.get("dry_run")), visual_review=bool(options.get("visual_review")),
                             progress=progress, on_result=on_result, owner_id=job.owner,
@@ -288,6 +406,8 @@ class Scheduler:
                     job.status = result.get("status") if result.get("status") in FINISHED else "complete"
                     job.message = {"complete": "Done", "partial": "Some videos failed",
                                    "failed": "Failed"}.get(job.status, "Done")
+                    if job.status == "complete":
+                        self._drop_earlier_run(job, earlier)
         except ProcessingCancelled:
             with self.lock:
                 if edit:
@@ -309,6 +429,26 @@ class Scheduler:
                 job.stage = ""
                 self.cancel_events.pop(job.id, None)
                 self._touch(job, force=True)
+
+    @staticmethod
+    def _drop_earlier_run(job, earlier):
+        """A complete re-run replaces the earlier run's videos: one version per lecture.
+
+        Only a run folder (32 hex characters) directly in the output folder is removed,
+        and only after the new run finished completely; a failed or partial re-run keeps it.
+        """
+        if earlier is None or not job.report_path:
+            return
+        try:
+            output = config.OUTPUT_DIR.resolve()
+            old, new = earlier.resolve(), Path(job.report_path).parent.resolve()
+        except OSError:
+            return
+        if (old == new or old.parent != output or len(old.name) != 32
+                or any(c not in "0123456789abcdef" for c in old.name)):
+            return
+        shutil.rmtree(old, ignore_errors=True)
+        logger.info("Re-run of %s complete; earlier videos replaced", job.filename)
 
     def _absorb(self, job, report):
         job.report_path = report.get("report_path") or job.report_path
@@ -346,6 +486,9 @@ class Scheduler:
             seen = set()
         with self.lock:
             known = {str(Path(j.report_path).resolve()) for j in self.jobs.values() if j.report_path}
+            # A retry's earlier run folder is not a Classic-page lecture: its report names the
+            # job's own saved copy. Listing it made ghost doubles on every restart (18 Nov 2026).
+            own_sources = {Path(j.input_path).name for j in self.jobs.values() if j.input_path}
         added = 0
         for path in sorted(Path(output_dir).glob("*/analysis.json"), key=lambda p: p.stat().st_mtime):
             key = str(path.resolve())
@@ -356,6 +499,9 @@ class Scheduler:
                 report = json.loads(path.read_text(encoding="utf-8"))
                 job_owner = owner or report.get("owner_id")
                 if not job_owner or not report.get("outputs"):
+                    continue
+                if (str(report.get("video") or "") in own_sources
+                        or Path(str(report.get("source") or "")).name in own_sources):
                     continue
                 outputs = {}
                 for kind, item in (report.get("outputs") or {}).items():

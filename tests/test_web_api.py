@@ -115,6 +115,136 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(scheduler.list("me"), [])
         scheduler.shutdown()
 
+    def test_a_video_added_again_reruns_its_one_job_and_replaces_its_videos(self):
+        output = self.root / "output"
+        output.mkdir()
+        runs = []
+        def runner(path, *, progress, on_result, stage_gate, owner_id, **options):
+            folder = output / ("%032x" % (len(runs) + 1))
+            folder.mkdir()
+            runs.append(folder)
+            report = {"status": "complete", "report_path": str(folder / "analysis.json"),
+                      "outputs": {"revision": {"status": "ready", "duration": 60, "path": str(folder / "r.mp4")}}}
+            on_result(report)
+            return report
+        size = self.video.stat().st_size
+        with patch.object(config, "OUTPUT_DIR", output):
+            scheduler = Scheduler(JobStore(self.root / "jobs"), runner=runner)
+            job = scheduler.submit("me", self.video, "l.mp4", {"mode": "balanced"}, size=size)
+            self.assertTrue(wait_until(lambda: job.status == "complete"))
+            self.assertIs(scheduler.same_video("me", "l.mp4", size), job)
+            self.assertIsNone(scheduler.same_video("me", "l.mp4", size + 1))  # another video, same name
+            self.assertIsNone(scheduler.same_video("other", "l.mp4", size))
+            self.assertIs(scheduler.rerun(job, self.video, {"mode": "revision"}, size), job)
+            self.assertTrue(wait_until(lambda: job.status == "complete" and len(runs) == 2))
+            self.assertEqual(len(scheduler.list("me")), 1)
+            self.assertEqual(job.options["mode"], "revision")
+            self.assertFalse(runs[0].exists())  # the earlier run's videos were replaced
+            self.assertTrue(runs[1].exists())
+            scheduler.shutdown()
+
+    def test_failed_rerun_keeps_the_earlier_videos(self):
+        output = self.root / "output"
+        earlier = output / ("ab" * 16)
+        earlier.mkdir(parents=True)
+        with patch.object(config, "OUTPUT_DIR", output):
+            scheduler = Scheduler(JobStore(self.root / "jobs"), runner=FakePipeline(self.video, fail=True, seconds=0.01))
+            job = scheduler.submit("me", self.video, "l.mp4", {}, size=5)
+            self.assertTrue(wait_until(lambda: job.status == "failed"))
+            job.report_path = str(earlier / "analysis.json")
+            scheduler.retry("me", job.id)
+            self.assertTrue(wait_until(lambda: job.status == "failed" and job.finished))
+            self.assertTrue(earlier.exists())
+            scheduler.shutdown()
+
+    def test_lectures_listed_twice_before_are_merged_into_their_best_run(self):
+        from lecture_trimmer.server.jobs import Job
+        store = JobStore(self.root / "jobs")
+        video = self.root / "r.mp4"
+        video.write_bytes(b"x")
+        good = {"revision": {"status": "ready", "duration": 60, "path": str(video)}}
+        old = Job(id="a" * 32, owner="me", filename="l.mp4", input_path=str(self.video), options={},
+                  status="complete", outputs=good, finished=100)
+        failed = Job(id="b" * 32, owner="me", filename="l.mp4", input_path=str(self.video), options={},
+                     status="failed", finished=200)
+        other = Job(id="c" * 32, owner="me", filename="m.mp4", input_path=str(self.video), options={},
+                    status="complete", finished=50)
+        for job in (old, failed, other):
+            store.save(job)
+        scheduler = Scheduler(JobStore(self.root / "jobs"), runner=FakePipeline(self.video))
+        self.assertEqual(sorted(j.id for j in scheduler.list("me")), ["a" * 32, "c" * 32])
+        self.assertFalse((self.root / "jobs" / f"{'b' * 32}.json").exists())
+        self.assertTrue(video.exists())
+        scheduler.shutdown()
+
+    def test_a_retried_lectures_earlier_run_is_not_listed_again_at_start(self):
+        # 18 Nov 2026 desktop: 21 lectures listed as 26 after restarts; each extra was the
+        # earlier run folder of a retried lecture, named after the saved copy.
+        from lecture_trimmer.server.jobs import Job
+        output = self.root / "output"
+        sha = "f" * 64 + ".mp4"
+        snapshot = self.root / sha
+        snapshot.write_bytes(b"video")
+        def run_folder(name):
+            folder = output / name
+            folder.mkdir(parents=True)
+            video = folder / "lecture_revision.mp4"
+            video.write_bytes(b"v")
+            (folder / "analysis.json").write_text(json.dumps({
+                "video": sha, "source": str(snapshot), "owner_id": "me", "status": "complete", "duration": 3600,
+                "outputs": {"revision": {"status": "ready", "duration": 60, "path": str(video)}}}), encoding="utf-8")
+            return folder, video
+        earlier, _ = run_folder("1" * 32)
+        current, video = run_folder("2" * 32)
+        real = Job(id="a" * 32, owner="me", filename="uuid_720p.mp4", input_path=str(snapshot), options={},
+                   status="complete", report_path=str((current / "analysis.json").resolve()), duration=3600,
+                   outputs={"revision": {"status": "ready", "duration": 60, "path": str(video)}})
+        with patch.object(config, "OUTPUT_DIR", output):
+            store = JobStore(self.root / "jobs")
+            store.save(real)
+            first = Scheduler(store, runner=FakePipeline(self.video))
+            self.assertEqual(first.import_reports(output), 0)  # the earlier run is not a new lecture
+            self.assertEqual(len(first.list("me")), 1)
+            first.shutdown()
+            # A list from 1.2.9 already holds the ghost: it is merged and its old videos removed.
+            ghost = Job(id="b" * 32, owner="me", filename=sha, input_path=str(snapshot), options={},
+                        status="complete", report_path=str((earlier / "analysis.json").resolve()), duration=3600,
+                        outputs={"revision": {"status": "ready", "duration": 60, "path": str(earlier / "x.mp4")}})
+            store.save(ghost)
+            second = Scheduler(JobStore(self.root / "jobs"), runner=FakePipeline(self.video))
+            self.assertEqual([j.id for j in second.list("me")], ["a" * 32])
+            self.assertFalse(earlier.exists())
+            self.assertTrue(current.exists())
+            self.assertEqual(second.import_reports(output), 0)
+            second.shutdown()
+
+    def test_doubles_whose_saved_sources_are_gone_are_merged_by_length(self):
+        from lecture_trimmer.server.jobs import Job
+        store = JobStore(self.root / "jobs")
+        video = self.root / "r.mp4"
+        video.write_bytes(b"x")
+        good = {"revision": {"status": "ready", "duration": 60, "path": str(video)}}
+        gone = str(self.root / "deleted.mp4")
+        records = [
+            Job(id="a" * 32, owner="me", filename="l.mp4", input_path=gone, options={}, status="complete",
+                outputs=good, duration=3600.2, finished=300),
+            Job(id="b" * 32, owner="me", filename="l.mp4", input_path=gone, options={}, status="complete",
+                outputs=good, duration=3600.0, finished=100),
+            # Failed at the disk-full copy: no length, no source, no videos.
+            Job(id="c" * 32, owner="me", filename="l.mp4", input_path=gone, options={}, status="failed", finished=50),
+            # Same file name but a different length: another video, kept.
+            Job(id="d" * 32, owner="me", filename="l.mp4", input_path=gone, options={}, status="complete",
+                outputs=good, duration=1800, finished=200),
+        ]
+        for job in records:
+            store.save(job)
+        scheduler = Scheduler(JobStore(self.root / "jobs"), runner=FakePipeline(self.video))
+        self.assertEqual(sorted(j.id for j in scheduler.list("me")), ["a" * 32, "d" * 32])
+        self.assertIs(scheduler.same_video("me", "l.mp4", 999, 3600.4), scheduler.get("me", "a" * 32))
+        self.assertEqual(len(scheduler.summary("me")), 2)
+        self.assertNotIn("l.mp4", json.dumps(scheduler.summary("me")))
+        scheduler.shutdown()
+
     def test_new_videos_from_choices_use_only_the_render_slot_and_no_ai(self):
         calls = []
         def editor(report_path, choices, *, progress, on_result, owner_id, stage_gate):
@@ -243,6 +373,21 @@ class ApiTests(unittest.TestCase):
             estimate = self.client.get("/api/estimate?seconds=7200").json()
         self.assertEqual(estimate["inr"], 96.0)  # Plus PW speech at the measured ₹28/hour.
 
+    def test_the_same_video_added_again_keeps_one_entry(self):
+        data = self.video.read_bytes()
+        first = self.client.post("/api/jobs", headers=self.origin, json={
+            "lectures": [{"upload_id": self.upload(data, "l0.mp4")}], "options": {"outputs": ["questions"]}})
+        job_id = first.json()["jobs"][0]["id"]
+        self.assertTrue(wait_until(lambda: self.client.get(f"/api/jobs/{job_id}").json()["status"] == "complete"))
+        again_upload = self.upload(data, "l0.mp4")
+        again = self.client.post("/api/jobs", headers=self.origin, json={
+            "lectures": [{"upload_id": again_upload}], "options": {"outputs": ["questions"]}})
+        self.assertEqual(again.json()["jobs"][0]["id"], job_id)
+        self.assertTrue(wait_until(lambda: self.fake.calls == 2 and
+                                   self.client.get(f"/api/jobs/{job_id}").json()["status"] == "complete"))
+        self.assertEqual(len(self.client.get("/api/jobs").json()["jobs"]), 1)
+        self.assertFalse((self.root / "uploads" / again_upload).exists())  # the saved copy is reused
+
     def test_owner_choices_are_checked_then_queued(self):
         from lecture_trimmer.server.jobs import Job
         from tests.test_choices import report
@@ -324,7 +469,7 @@ class ApiTests(unittest.TestCase):
         with patch("lecture_trimmer.runtime.diagnostics.export_support", return_value=report) as export:
             saved = self.client.post("/api/support", headers=self.origin)
         self.assertEqual((saved.status_code, saved.content), (200, b"PK zip"))
-        export.assert_called_once_with("me")  # only this person's own error records
+        export.assert_called_once_with("me", [])  # only this person's own error records
         self.assertIn("attachment", saved.headers["content-disposition"])
 
     def test_other_people_and_other_sites_get_nothing(self):

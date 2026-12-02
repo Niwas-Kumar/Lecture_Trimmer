@@ -93,7 +93,8 @@ def fit_cut_to_sentences(start, end, words, *, fit_start=True, fit_end=True, lim
     return new_start, new_end
 
 
-def plan_activities(units, labels, duration, padding=.15, combined_labels=None, bridge_seconds=None, words=None):
+def plan_activities(units, labels, duration, padding=.15, combined_labels=None, bridge_seconds=None, words=None,
+                    revision_ids=None):
     bridge_seconds = config.MODES["balanced"]["bridge_seconds"] if bridge_seconds is None else bridge_seconds
     by_id = {u.id: u for u in units}
     activities = {a.first_id: a for a in labels.activities}
@@ -115,7 +116,8 @@ def plan_activities(units, labels, duration, padding=.15, combined_labels=None, 
         end = min(duration, max(end, min(next_start, end+padding)))
         intervals[a.first_id] = KeepRange(start=start, end=end)
     outputs, context_report = {}, {}
-    for kind in ("questions", "theory", "combined"):
+    kinds = ("questions", "theory", "combined") + (("revision",) if revision_ids is not None else ())
+    for kind in kinds:
         desired = {ActivityKind.QUESTIONS} if kind == "questions" else {ActivityKind.THEORY}
         if kind == "combined":
             desired = {ActivityKind.THEORY, ActivityKind.QUESTIONS}
@@ -126,6 +128,9 @@ def plan_activities(units, labels, duration, padding=.15, combined_labels=None, 
                 if set(combined_labels) & {"core_teaching", "low_density_teaching"}:
                     desired.add(ActivityKind.THEORY)
         selected = {a.first_id for a in ordered if a.kind in desired}
+        if kind == "revision":
+            # Theory plus the chosen key questions; recaps only when chosen.
+            selected = {a.first_id for a in ordered if a.first_id in revision_ids and a.kind != ActivityKind.NONACADEMIC}
         if kind == "questions" and config.ILLUSTRATIONS_IN_QUESTIONS:
             selected |= {a.first_id for a in ordered if a.role == ActivityRole.ILLUSTRATION}
         initial = set(selected)

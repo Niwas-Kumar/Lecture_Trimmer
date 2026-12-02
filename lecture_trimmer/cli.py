@@ -5,7 +5,7 @@ from pathlib import Path
 
 import lecture_trimmer.config as config
 from lecture_trimmer.models import Label
-from lecture_trimmer.processing.pipeline import OUTPUT_TITLES, process_video
+from lecture_trimmer.processing.pipeline import DEFAULT_OUTPUTS, OUTPUT_TITLES, process_video
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
 
@@ -13,7 +13,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("video", type=Path)
-    ap.add_argument("--outputs", nargs="+", choices=list(OUTPUT_TITLES), default=list(OUTPUT_TITLES))
+    ap.add_argument("--outputs", nargs="+", choices=list(OUTPUT_TITLES), default=list(DEFAULT_OUTPUTS))
     ap.add_argument("--out", type=Path, help="optional MP4 path for the combined video")
     ap.add_argument("--language", help="spoken language, e.g. Hindi or en")
     ap.add_argument("--context", default="", help="subject/chapter hint")

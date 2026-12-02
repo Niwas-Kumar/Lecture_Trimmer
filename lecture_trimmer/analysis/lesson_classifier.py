@@ -376,6 +376,30 @@ def _divide_edit(edit, children):
     return divided
 
 
+def keep_required_context(activities, edits, warnings):
+    """Keep whole an activity that another one needs, if its editor called all of it unrelated.
+
+    Each edit batch is checked alone, so a later activity's dependency on one that a
+    different batch's editor relabelled entirely nonacademic (and cut) only surfaces in
+    the whole-lecture refinement, which then failed the paid analysis on every retry
+    (seen 18 Nov 2026, 1.2.7). The mapper's academic label plus the dependency outweigh
+    one editor reply: the activity is kept uncut and flagged, as in fallback_edit.
+    """
+    needed = {dependency for a in activities for dependency in a.depends_on}
+    kept = []
+    for index, edit in enumerate(edits):
+        if (edit.activity_id in needed and edit.subactivities
+                and not any(child.kind in ACADEMIC for child in edit.subactivities)):
+            edits[index] = ActivityEdit(
+                activity_id=edit.activity_id, cuts=[], essential_ids=[], review_required=True,
+                review_reason="The editor called this whole passage unrelated, but a later section builds on it; kept.")
+            kept.append(edit.activity_id)
+    if kept:
+        logger.warning("Activities %s relabelled unrelated but required by later ones; kept whole", kept)
+        warnings.append(f"{len(kept)} passage(s) another section builds on were kept whole and flagged for review.")
+    return edits
+
+
 def refine_activities(units, activities, edits):
     """Apply optional editorial map corrections with strict whole-graph validation.
 
@@ -460,19 +484,31 @@ def split_long_activities(activities, units, request, window_prompt, warnings, n
         return activities
     families = {first: [c for c in children if a.first_id <= c.first_id <= a.last_id]
                 for first, a in ranges.items()}
+    # Copies: if the split does not fit, the original map is returned untouched.
     refined = []
     for activity in activities:
-        refined.extend(families.get(activity.first_id, [activity]))
-    # A later dependency on a split parent still means all of its academic context.
+        refined.extend(families.get(activity.first_id, [activity.model_copy()]))
+    # A later dependency on a split parent still means all of its academic context. The
+    # parent's first ID may now start a non-academic child (chatter opening the long
+    # section), so it is kept only if that child is academic.
     for activity in refined:
         expanded = []
         for dependency in activity.depends_on:
-            expanded.append(dependency)
-            if dependency in families:
-                expanded.extend(c.first_id for c in families[dependency]
-                                if c.kind in ACADEMIC and c.first_id < activity.first_id)
+            if dependency not in families:
+                expanded.append(dependency)
+                continue
+            parts = [c.first_id for c in families[dependency]
+                     if c.kind in ACADEMIC and c.first_id < activity.first_id]
+            expanded.extend(parts or [dependency])
         activity.depends_on = list(dict.fromkeys(expanded))
-    refined = validate_map(LessonMap(activities=refined), units)
+    try:
+        refined = validate_map(LessonMap(activities=refined), units)
+    except ValueError as exc:
+        # Seen on 18 Nov 2026: a valid split that did not fit the whole lecture failed
+        # it after the analysis was paid. Keeping the sections whole keeps all content.
+        logger.warning("Split long activities do not fit the lecture map; kept whole: %s", exc)
+        warnings.append("Some long sections could not be split reliably and were kept whole.")
+        return activities
     if len(refined) > len(activities):
         logger.info("Split %d long activities into %d", len(long), sum(len(f) for f in families.values()))
     return refined
@@ -504,6 +540,15 @@ MODE_NOTES = {
     "aggressive": ("Mode: study essentials. In stage 2 also cut re-explanations and repeated calculations "
                    "once a point is clearly established, unless they add a step, insight, condition or "
                    "correction. Keep every solution complete and learnable."),
+    "revision": ("Mode: revision one-shot for students who already studied this chapter. In stage 2 cut "
+                 "re-explanations and repeated calculations once a point is clearly established (repetition). "
+                 "Also cut, as filler or waiting, every whole unit that only: reads or reacts to poll results "
+                 "or percentages ('22% log fanse, 68% ne sahi kiya'); praises or reacts ('bahut badhiya', "
+                 "'shabash', 'sahi pakde ho'); asks whether students remember or studied something without "
+                 "teaching it; says what will be studied later or was done in another class or chapter; "
+                 "jokes or tells a side story; or is transition talk with no content ('chalo next question', "
+                 "'ab aage badhte hain', 'ek minute'). Keep every definition, formula, condition, derivation "
+                 "step, diagram explanation, trap, correction and complete solution."),
 }
 
 
@@ -823,6 +868,7 @@ def classify_activities(units, context="", backend="auto", mode="balanced", use_
                     raise
                 notify(.3 + .7*done/len(batches), f"Reviewed complete teaching sections {done}/{len(batches)}")
         edits.sort(key=lambda e: e.activity_id)
+        edits = keep_required_context(activities, edits, warnings)
         activities, edits = refine_activities(units, activities, edits)
         validate_study_edits(LessonEdits(activities=edits), activities, units)
         # Uncertain inputs cannot be safely removed even if an editor disregards the prompt.

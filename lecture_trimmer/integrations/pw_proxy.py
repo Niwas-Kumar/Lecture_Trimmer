@@ -337,8 +337,11 @@ class PWJob:
         self.usage = AIUsage()
 
     # A dropped connection or a gateway error never reached the model, so a short
-    # wait and resend is safe and free. Timeouts are not resent here: the request
-    # may still have run (and been billed); callers decide whether to repeat it.
+    # wait and resend is safe and free. A 500 from PW is a passing service error
+    # (four lectures failed on one on 18 Nov 2026); resending one request costs far
+    # less than failing the lecture, whose retry would send it again anyway.
+    # Timeouts are not resent here: the request may still have run (and been
+    # billed); callers decide whether to repeat it.
     RETRY_DELAYS = (3, 10)
 
     def generate(self, *, model, request, native=False):
@@ -351,7 +354,7 @@ class PWJob:
             except Exception as exc:
                 self.usage.record(model, failed=True)
                 transient = isinstance(exc, ProxyCallError) and (
-                    exc.category == "connection" or exc.code in {502, 503, 504})
+                    exc.category == "connection" or exc.code in {500, 502, 503, 504})
                 if delay is None or not transient:
                     raise
                 logger.info("PW request did not connect; retrying in %s s", delay)

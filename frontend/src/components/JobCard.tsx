@@ -92,6 +92,12 @@ export function JobCard({ job, now, onOpen }: { job: Job; now: number; onOpen: (
         {(job.status === "failed" || job.status === "cancelled" || job.status === "partial") && (
           <button className="ghost small" disabled={busy} onClick={() => run(() => api.retry(job.id))}>Retry</button>
         )}
+        {job.status === "complete" && (
+          <button className="ghost small" disabled={busy} title="Analyse again with the current rules; the saved transcript is reused"
+            onClick={() => confirm(`Run ${job.filename} again with the current rules? The saved transcript is reused; only the new AI editing is charged.`) && run(() => api.retry(job.id))}>
+            Run again
+          </button>
+        )}
         {!active && (
           <button className="ghost small danger" disabled={busy} onClick={() => confirm(`Remove ${job.filename} from the list? Saved videos stay on disk.`) && run(() => api.remove(job.id))}>
             Remove

@@ -121,8 +121,11 @@ MODES = {
 }
 # Students copy the board in these subjects, so silences are shortened less.
 BOARD_WORK_SUBJECTS = {"mathematics", "physics", "chemistry", "commerce", "aptitude"}
+# Revision one-shot jobs: Study-essentials settings plus a stricter revision edit note.
+MODES["revision"] = dict(MODES["aggressive"])
 BOARD_WORK_PAUSES = {"balanced": dict(pause_min=5.0, pause_keep=3.0),
-                     "aggressive": dict(pause_min=3.0, pause_keep=1.5)}
+                     "aggressive": dict(pause_min=3.0, pause_keep=1.5),
+                     "revision": dict(pause_min=3.0, pause_keep=1.5)}
 # Many small cuts feel worse than a few seconds of extra speech: an activity keeps at
 # most this many cuts per 10 minutes (never fewer than MIN_CUTS_PER_ACTIVITY).
 MAX_CUTS_PER_10_MIN = 6
@@ -142,6 +145,13 @@ ILLUSTRATIONS_IN_QUESTIONS = os.getenv("TRIMMER_ILLUSTRATIONS_IN_QUESTIONS", "")
 MAX_CONTEXT_SECONDS = float(os.getenv("TRIMMER_MAX_CONTEXT_SECONDS", "180"))
 # Batch processing: lectures analysed by the AI at the same time, and the total
 # number of AI requests in flight across all of them (keeps PW within its limits).
+# Revision video: check silent pauses for board writing before shortening them.
+# Revision video: cross-dissolve at each cut (seconds) to hide jump cuts; 0 = hard cuts.
+REVISION_DISSOLVE_SECONDS = float(os.getenv("TRIMMER_REVISION_DISSOLVE", "0.3"))
+# Revision video: kept fragments shorter than this are joined to a neighbour when the gap is short.
+REVISION_MIN_FRAGMENT_SECONDS = 2.0
+REVISION_FRAGMENT_BRIDGE_SECONDS = 8.0
+REVISION_BOARD_CHECK = os.getenv("TRIMMER_REVISION_BOARD_CHECK", "1").lower() not in {"0", "false", "no"}
 PARALLEL_ANALYSES = max(1, int(os.getenv("TRIMMER_PARALLEL_ANALYSES", "3")))
 AI_MAX_CONCURRENT_REQUESTS = max(1, int(os.getenv("TRIMMER_AI_MAX_CONCURRENT_REQUESTS", "6")))
 # Set to 0 to keep every pause exactly as recorded.

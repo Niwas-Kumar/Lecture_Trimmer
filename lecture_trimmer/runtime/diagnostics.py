@@ -96,14 +96,19 @@ def record_error(exc, *, stage='processing', owner=None):
     logging.getLogger('trimmer').error('%s failed: %s [reference %s]', stage, type(exc).__name__, reference)
     return reference
 
-def export_support(owner=None):
-    """Only errors belonging to this authenticated user; no cross-account logs."""
+def export_support(owner=None, jobs=None):
+    """Only errors belonging to this authenticated user; no cross-account logs.
+
+    jobs: this user's lecture list without file names (status, length, video counts).
+    """
     root = DATA_ROOT / 'support'
     root.mkdir(parents=True, exist_ok=True)
     target = root / f'LectureTrimmer-support-{uuid.uuid4().hex[:12]}.zip'
     with _lock, zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as bundle:
         bundle.writestr('system.json', json.dumps({'app_version': VERSION, 'system': platform.system(),
                                                    'architecture': platform.machine(), 'python': platform.python_version()}))
+        if jobs is not None:
+            bundle.writestr('jobs.json', json.dumps(jobs, indent=1))
         for path in (LOG_DIR / 'errors').glob('*.json'):
             try:
                 item = json.loads(path.read_text(encoding='utf-8'))

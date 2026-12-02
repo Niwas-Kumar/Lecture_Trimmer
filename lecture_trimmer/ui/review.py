@@ -56,7 +56,7 @@ def build_sections(report):
         length = max(end - start, 1e-6)
         text = " ".join(units[i]["text"] for i in range(a["first_id"], a["last_id"] + 1) if i in units)
         videos = []
-        for kind in ("questions", "theory", "combined"):
+        for kind in ("questions", "theory", "combined", "revision"):
             share = _overlap(start, end, outputs.get(kind, {}).get("keep", [])) / length
             if share > 0.05:
                 note = ""
@@ -140,7 +140,7 @@ def _rows(sections, clickable=False):
     rows = []
     for s in sections:
         color, label = COLORS.get(s["kind"], COLORS["uncertain"])
-        videos = ", ".join(("Theory + questions" if v["kind"] == "combined" else v["kind"].title())
+        videos = ", ".join({"combined": "Theory + questions", "revision": "Revision one-shot"}.get(v["kind"], v["kind"].title())
                            + (" (as needed context)" if v["note"] else "") for v in s["videos"]) or "Not in any video"
         role = ROLE_NAMES.get(s["role"], s["role"] or "—")
         evidence = (f'<div style="opacity:.8;font-style:italic">“{html.escape(s["evidence"][:240])}”</div>'

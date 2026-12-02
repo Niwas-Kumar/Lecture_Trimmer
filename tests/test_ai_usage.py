@@ -36,7 +36,7 @@ class UsageTests(unittest.TestCase):
         job = PWJob(Mock(), "retry")
         incomplete = billed("0.2")
         incomplete["result"]["candidates"][0]["finishReason"] = "MAX_TOKENS"
-        job.session.generate.side_effect = [incomplete, ProxyCallError(500), billed("0.3")]
+        job.session.generate.side_effect = [incomplete, ProxyCallError(400), billed("0.3")]
         client = job.client("gemini")
         try:
             with self.assertRaises(RuntimeError):

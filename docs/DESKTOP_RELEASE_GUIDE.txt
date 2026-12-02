@@ -47,15 +47,22 @@ outright), so PW-only sharing cannot work with the in-app updater. Do not share 
    since 1.2.2 the app only uses the link from its installer):
    python tools/build_desktop.py --version <version> --manifest-url "PASTE_LATEST_JSON_FILE_LINK"
 
-FUTURE CODE / PROMPT / UI UPDATES
-1. Make and test the source changes. Choose a higher version, such as 1.0.1.
-2. Run: python tools/build_desktop.py --version 1.0.1 --release-only
-3. Upload releases\1.0.1\LectureTrimmer-1.0.1-update.zip and copy its readable Drive FILE link.
-4. Run: python tools/build_desktop.py --version 1.0.1 --publish-existing --archive-url "PASTE_NEW_ZIP_LINK"
+FUTURE CODE / PROMPT / UI UPDATES (the order matters)
+1. Make and test the source changes. Choose a higher version, such as 1.2.7.
+2. Run: python tools/build_desktop.py --version 1.2.7 --release-only
+   This makes releases\1.2.7\LectureTrimmer-1.2.7-update.zip and latest-NOT-SIGNED-YET.json.
+   There is deliberately NO latest.json yet: never upload the NOT-SIGNED-YET file.
+3. Upload LectureTrimmer-1.2.7-update.zip (the small ~0.3 MB ZIP, NOT the Setup.exe) to the update
+   folder, share it as Anyone with the link (Viewer), and copy its Drive FILE link.
+4. Run: python tools/build_desktop.py --version 1.2.7 --publish-existing --archive-url "PASTE_NEW_ZIP_LINK"
+   Only now does releases\1.2.7\latest.json appear (signed, with the ZIP link inside).
 5. In Drive, use Manage versions > Upload new version on the ORIGINAL latest.json file.
-   Upload releases\1.0.1\latest.json. Keep the same Drive file ID/link. Do not delete/re-create it.
+   Upload releases\1.2.7\latest.json. Keep the same Drive file ID/link. Do not delete/re-create it.
 6. Users click Check for updates, then Restart to apply update. No reinstallation is needed.
    Only application code is downloaded. Saved videos, transcripts, models and settings stay intact.
+Old update ZIPs in Drive may be deleted once the new latest.json is uploaded.
+If users see "Use an HTTPS update-file link from the tool owner", the latest.json in Drive has no
+ZIP link (it was uploaded before step 4): finish steps 3-5.
 
 Keep .release-private\signing-key.bin backed up privately. The matching public verification key
 is built into the runtime. Losing or changing the private key breaks trust with existing installs.

@@ -1,6 +1,6 @@
 // Typed client for the Lecture Trimmer API (lecture_trimmer/server/api.py).
 
-export type OutputKind = "questions" | "theory" | "combined";
+export type OutputKind = "questions" | "theory" | "combined" | "revision";
 export type JobStatus = "queued" | "waiting" | "running" | "complete" | "partial" | "failed" | "cancelled";
 export type Stage = "" | "prepare" | "transcribe" | "analyse" | "render";
 
@@ -30,6 +30,7 @@ export interface JobOptions {
   language: string;
   visual_review: boolean;
   fresh: boolean;
+  course?: string;
   dry_run: boolean;
 }
 
@@ -124,9 +125,18 @@ export const api = {
     request<Job>(`/api/jobs/${id}/choices`, { method: "POST", body: JSON.stringify({ choices }) }),
   remove: (id: string) => request<{ ok: boolean }>(`/api/jobs/${id}`, { method: "DELETE" }),
   discardUpload: (id: string) => request<{ ok: boolean }>(`/api/uploads/${id}`, { method: "DELETE" }),
+  readSheet: (source: string) =>
+    request<{ lectures: { url: string; chapter?: string; faculty?: string; date?: string }[]; order_file: string }>(
+      "/api/links/sheet", { method: "POST", body: JSON.stringify({ source }) }),
   addLink: (url: string) =>
     request<{ upload_id: string; filename: string; size: number }>("/api/links", { method: "POST", body: JSON.stringify({ url }) }),
   uploadStatus: (id: string) => request<UploadStatus>(`/api/uploads/${id}`),
+  oneShot: () => request<OneShotStatus>("/api/oneshot"),
+  joinOneShot: (order: string, allow_missing: boolean) =>
+    request<{ ok: boolean }>("/api/oneshot/join", { method: "POST", body: JSON.stringify({ order, allow_missing }) }),
+  cancelOneShot: () => request<{ ok: boolean }>("/api/oneshot/cancel", { method: "POST" }),
+  oneShotVideoUrl: (order: string, download = false) =>
+    `/api/oneshot/video?order=${encodeURIComponent(order)}${download ? "&download=true" : ""}`,
   updateStatus: () => request<UpdateStatus>("/api/update"),
   checkForUpdate: () => request<{ message: string }>("/api/update/check", { method: "POST" }),
   restartForUpdate: () => request<{ message: string }>("/api/update/restart", { method: "POST" }),
@@ -136,6 +146,29 @@ export const api = {
     return response.blob();
   },
 };
+
+export interface OneShotStatus {
+  orders: {
+    id: string;
+    title: string;
+    total: number;
+    ready: number;
+    missing: string[];
+    saved: number;
+    joined: { size: number; time: number; file: string } | null;
+  }[];
+  join: {
+    status: "running" | "ready" | "failed";
+    order: string;
+    title: string;
+    fraction: number;
+    message: string;
+    parts: number;
+    skipped: number;
+    duration?: number;
+    chapters?: { start: number; title: string }[];
+  } | null;
+}
 
 export interface UpdateStatus {
   installed: boolean;

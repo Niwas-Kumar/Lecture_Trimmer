@@ -459,6 +459,35 @@ class LessonRefinementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "required by another"):
             lessons.refine_activities(source, mapped, reviewed)
 
+    def test_required_activity_relabelled_unrelated_by_its_editor_is_kept_whole(self):
+        # 18 Nov 2026 (1.2.7): each batch validated, then the whole lecture failed on every retry.
+        source = units(6)
+        mapped = [activity(0, 1), activity(2, 3), activity(4, 5, ActivityKind.QUESTIONS, depends_on=[0])]
+        reviewed = [edit(0, [cut(0, 1)], subactivities=[activity(0, 1, ActivityKind.NONACADEMIC)]),
+                    edit(2), edit(4)]
+        lessons.validate_study_edits(LessonEdits(activities=reviewed), mapped, source)
+        warnings = []
+        kept = lessons.keep_required_context(mapped, reviewed, warnings)
+        refined, edits = lessons.refine_activities(source, mapped, kept)
+        lessons.validate_study_edits(LessonEdits(activities=edits), refined, source)
+        self.assertEqual([(a.first_id, a.kind) for a in refined][0], (0, ActivityKind.THEORY))
+        self.assertEqual(edits[0].cuts, [])
+        self.assertTrue(edits[0].review_required)
+        self.assertEqual(len(warnings), 1)
+        plans, _ = plan_activities(source, lessons.make_labels(source, refined, edits), 60, padding=0)
+        self.assertEqual(intervals(plans["questions"]), [(0, 20), (40, 60)])
+
+    def test_unrequired_activity_relabelled_unrelated_keeps_its_editor_cut(self):
+        source = units(4)
+        mapped = [activity(0, 1), activity(2, 3)]
+        reviewed = [edit(0, [cut(0, 1)], subactivities=[activity(0, 1, ActivityKind.NONACADEMIC)]), edit(2)]
+        warnings = []
+        kept = lessons.keep_required_context(mapped, reviewed, warnings)
+        refined, edits = lessons.refine_activities(source, mapped, kept)
+        self.assertEqual(refined[0].kind, ActivityKind.NONACADEMIC)
+        self.assertEqual([(c.first_id, c.last_id) for c in edits[0].cuts], [(0, 1)])
+        self.assertEqual(warnings, [])
+
     def test_refinement_cannot_restore_an_approved_cut(self):
         source = units(3)
         mapped = [activity(0, 2)]
@@ -745,6 +774,31 @@ class EditorRuleTests(unittest.TestCase):
             [activity(0, 239, ActivityKind.QUESTIONS, role=ActivityRole.TASK)], source,
             lambda *a, **k: (_ for _ in ()).throw(ValueError("bad")), lambda w: "", warnings)
         self.assertEqual([(a.first_id, a.last_id) for a in kept], [(0, 239)])
+        self.assertTrue(warnings)
+
+    def test_split_starting_with_chatter_keeps_dependencies_and_a_bad_fit_never_fails(self):
+        # 18 Nov 2026: a long section split into chatter + teaching; a later question that
+        # depended on the section's first ID then failed the whole (already paid) lecture.
+        source = units(300, seconds=5)
+        def original():
+            return [activity(0, 239), activity(240, 299, ActivityKind.QUESTIONS, depends_on=[0])]
+        def reply(children):
+            return lambda prompt, instructions, schema, validate: validate(LessonMap(activities=children))
+        warnings = []
+        split = lessons.split_long_activities(
+            original(), source, reply([activity(0, 19, ActivityKind.NONACADEMIC), activity(20, 239)]),
+            lambda w: "", warnings)
+        self.assertEqual([(a.first_id, a.last_id, a.kind) for a in split],
+                         [(0, 19, ActivityKind.NONACADEMIC), (20, 239, ActivityKind.THEORY),
+                          (240, 299, ActivityKind.QUESTIONS)])
+        self.assertEqual(split[2].depends_on, [20])
+        self.assertFalse(warnings)
+        # No academic part left to depend on: the section is kept whole, the map unchanged.
+        before = original()
+        kept = lessons.split_long_activities(
+            before, source, reply([activity(0, 239, ActivityKind.NONACADEMIC)]), lambda w: "", warnings)
+        self.assertEqual([(a.first_id, a.last_id, a.kind, a.depends_on) for a in kept],
+                         [(0, 239, ActivityKind.THEORY, []), (240, 299, ActivityKind.QUESTIONS, [0])])
         self.assertTrue(warnings)
 
     def test_subject_packs_and_pause_rules_cover_new_streams(self):

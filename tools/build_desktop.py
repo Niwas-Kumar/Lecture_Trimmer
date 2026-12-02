@@ -50,8 +50,32 @@ def payload(version, archive_url=''):
                'archive': {'url':archive_url, 'size':archive.stat().st_size,
                            'sha256':hashlib.sha256(archive.read_bytes()).hexdigest()}}
     envelope = {'release': release, 'signature': base64.b64encode(key.sign(canonical(release))).decode()}
-    (release_dir / 'latest.json').write_text(json.dumps(envelope, indent=2), encoding='utf-8')
+    write_channel(release_dir, envelope)
     return release_dir, envelope, public
+
+UNSIGNED = 'latest-NOT-SIGNED-YET.json'
+
+def write_channel(release_dir, envelope):
+    """latest.json exists only once it carries the ZIP's download link (after --publish-existing).
+    Before that the file is named so it cannot be uploaded to Drive by mistake: an update file
+    without a ZIP link makes installed apps say 'Use an HTTPS update-file link'."""
+    text = json.dumps(envelope, indent=2)
+    signed = release_dir / 'latest.json'
+    if envelope['release']['archive']['url']:
+        signed.write_text(text, encoding='utf-8')
+        (release_dir / UNSIGNED).unlink(missing_ok=True)
+        return
+    (release_dir / UNSIGNED).write_text(text, encoding='utf-8')
+    if signed.exists():
+        old = json.loads(signed.read_text(encoding='utf-8'))
+        if not old['release']['archive']['url'] or old['release']['archive']['sha256'] != envelope['release']['archive']['sha256']:
+            signed.unlink()   # stale: it does not describe this ZIP
+
+def channel_file(release_dir):
+    for name in (UNSIGNED, 'latest.json'):
+        if (release_dir / name).exists():
+            return release_dir / name
+    raise RuntimeError(f'No update file in {release_dir}. Run --release-only first.')
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -68,15 +92,16 @@ def main():
         version_tuple(args.version)
         download_url(args.archive_url)
         release_dir = ROOT / 'releases' / args.version
-        envelope = json.loads((release_dir / 'latest.json').read_text())
+        envelope = json.loads(channel_file(release_dir).read_text(encoding='utf-8'))
         archive = release_dir / f'LectureTrimmer-{args.version}-update.zip'
         if hashlib.sha256(archive.read_bytes()).hexdigest() != envelope['release']['archive']['sha256']:
             raise RuntimeError('The ZIP changed after the release was prepared. Re-upload it before publishing.')
         envelope['release']['archive']['url'] = args.archive_url
         key, _ = signing_key()
         envelope['signature'] = base64.b64encode(key.sign(canonical(envelope['release']))).decode()
-        (release_dir / 'latest.json').write_text(json.dumps(envelope, indent=2), encoding='utf-8')
+        write_channel(release_dir, envelope)
         print('Signed channel ready:', release_dir / 'latest.json')
+        print('Upload it with Drive "Manage versions" on the existing latest.json (keep the same link).')
         return
     release_dir, envelope, public = payload(args.version, args.archive_url)
     if args.release_only:

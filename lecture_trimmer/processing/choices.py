@@ -215,7 +215,8 @@ def remake_videos(report_path, choices, *, progress=None, on_result=None, owner_
             try:
                 result = export_output(video, render_plans[kind], out, cut_style=cut_style, encoder=encoder,
                                        progress=export_progress, render_cache=render_cache,
-                                       completed_cache=completed_cache)
+                                       completed_cache=completed_cache,
+                                       dissolve=config.REVISION_DISSOLVE_SECONDS if kind == "revision" else 0.0)
                 item.update(result, error=None, error_reference=None)
                 drop(old, keep=out)
             except Exception as exc:
